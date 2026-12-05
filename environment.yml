@@ -1,0 +1,12 @@
+name: de
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pyarrow
+  - pip
+  - pip:
+      - databricks-sql-connector
+      - python-dotenv
+      - requests
+      - pytest

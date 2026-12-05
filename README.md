@@ -1,0 +1,65 @@
+# delbo-paberolis-villanueva-de
+
+Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databricks. Por ahora está la capa Bronze. Silver y Gold todavía no existen.
+
+## Estructura
+
+- `bronze/`: notebooks de Databricks, uno por fuente. Solo leen parámetros y llaman a una función.
+- `src/bronze/`: la lógica de Bronze, importable desde los notebooks y desde los tests.
+- `tests/`: pruebas que corren en la máquina local, sin cluster.
+- `capas/bronze.md`: qué hace Bronze y por qué.
+- `scripts/connect.py`: prueba de conexión al SQL warehouse.
+
+## Bronze
+
+Los notebooks se ejecutan desde el Git folder del workspace, en este orden:
+
+1. `bronze/ingest_flights`: carga los tres CSV del volume en `airlines`, `airports` y `flights`.
+2. `bronze/ingest_weather`: pide a Open-Meteo el clima de los 50 orígenes con más vuelos.
+3. `bronze/ingest_holidays`: pide a Nager.Date los feriados de Estados Unidos.
+
+Los pasos 2 y 3 leen las tablas del paso 1 y no dependen entre sí. Cada corrida es un full load: reemplaza las tablas, así que re-ejecutar no duplica filas.
+
+Parámetros (widgets), con su valor por defecto:
+
+| Widget | Default | Notebooks |
+|---|---|---|
+| `catalog` | `delbo-paberolis-villanueva-de` | los tres |
+| `batch_id` | vacío: usa el timestamp de la corrida | los tres |
+| `volume_path` | `/Volumes/delbo-paberolis-villanueva-de/bronze/csv` | vuelos |
+| `start_date`, `end_date` | `2015-01-01`, `2015-12-31` | clima y feriados |
+| `top_n` | `50` | clima |
+
+Cada carga queda en `bronze.ingestion_log`, y lo que no se pudo ingestar en `bronze.ingestion_rejects`.
+
+## Setup local
+
+```bash
+conda env create -f environment.yml
+conda activate de
+cp .env.example .env
+```
+
+Completá `DATABRICKS_TOKEN` en `.env` con un access token del workspace. El archivo `.env` no se commitea.
+
+Si el entorno ya existe y cambian las dependencias:
+
+```bash
+conda env update -f environment.yml --prune
+```
+
+## Pruebas
+
+```bash
+conda activate de
+pytest
+```
+
+## Probar la conexión
+
+```bash
+conda activate de
+python scripts/connect.py
+```
+
+Ejecuta `SELECT * FROM range(10)` e imprime las filas. No lee ni escribe tablas del catálogo.
