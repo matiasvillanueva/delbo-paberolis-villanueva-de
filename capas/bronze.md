@@ -88,15 +88,6 @@ Una sola llamada a `https://date.nager.at/api/v3/PublicHolidays/2015/US`. De la 
 
 El enunciado pide pruebas de la transformación y deja el alcance al grupo. El mínimo es un test local, sin cluster, de la función que elige los 50 orígenes con coordenada. Esa decisión cambia a qué ciudades se les pide clima. Está en `tests/test_airports.py` y se corre con `pytest`.
 
-## Plata, después de Bronze
+## Plata y Gold
 
-Silver es el mismo negocio, ya tipado y con claves, para que Gold A y Gold B se armen con joins. Una fila de negocio por entidad. Full load con overwrite, igual que Bronze. Gold lee Silver. La estrella y `ml_flight_delay_training` no se arman desde Bronze.
-
-- `silver.airlines`: una fila por aerolínea. Clave `airline_code` (IATA). `airline_name` string.
-- `silver.airports`: una fila por aeropuerto. Clave `airport_code` (IATA). Nombre, ciudad, estado, país, latitud y longitud en double.
-- `silver.flights`: una fila por vuelo programado, incluidos cancelados y desviados. Clave natural `flight_date + airline_code + flight_number + origin_airport_code + scheduled_departure`. Fecha como date, horarios de programación como hora y minuto, demoras y distancia como números, cancelado y desviado como boolean. Conserva la operación real (`arrival_delay`, causas, etc.) porque es el hecho. Gold B es quien no las usa como predictoras.
-- `silver.weather_hourly`: una fila por aeropuerto de origen, fecha local y hora, tomadas de `local_time` de Bronze. Clave `airport_code + weather_date + weather_hour`. Las seis variables en double. Precipitación y nieve quedan nombradas como acumulado de la hora previa, que es lo que devuelve la API.
-- `silver.holidays`: una fila por fecha feriada presente en los vuelos. Clave `holiday_date`. Nombre local, nombre, país y tipos.
-- `silver.quality_results`: el resultado de los controles, una fila por regla y corrida. El mínimo es tres reglas: clave natural de `flights` nula, clave natural duplicada, y aerolínea o aeropuerto que no existe en su dimensión.
-
-Los códigos numéricos de aeropuerto que aparecen desde octubre de 2015 no matchean `airports`. En Silver se dejan con `airport_code` nulo y el valor crudo en `origin_airport_raw` / `destination_airport_raw`. Esos vuelos caen en el control de aeropuerto inexistente. No se inventa un mapa que no está en las fuentes.
+Silver y Gold están en `capas/silver.md` y `capas/gold.md`. Gold lee Silver, no Bronze.

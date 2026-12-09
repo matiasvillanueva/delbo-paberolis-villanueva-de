@@ -1,13 +1,14 @@
 # delbo-paberolis-villanueva-de
 
-Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databricks. Por ahora está la capa Bronze. Silver y Gold todavía no existen.
+Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databricks. Gold publica el modelo de datos para las preguntas de puntualidad y el dataset de entrenamiento. No entrena un modelo.
 
 ## Estructura
 
-- `bronze/`: notebooks de Databricks, uno por fuente. Solo leen parámetros y llaman a una función.
-- `src/bronze/`: la lógica de Bronze, importable desde los notebooks y desde los tests.
+- `bronze/`, `silver/`, `gold/`: notebooks de Databricks. Solo leen parámetros y llaman a una función.
+- `src/`: la lógica de cada capa, importable desde los notebooks y desde los tests.
+- `gold/preguntas.sql`: las tres consultas de puntualidad, sobre la estrella.
 - `tests/`: pruebas que corren en la máquina local, sin cluster.
-- `capas/bronze.md`: qué hace Bronze y por qué.
+- `capas/`: qué hace cada capa y por qué.
 - `scripts/connect.py`: prueba de conexión al SQL warehouse.
 
 ## Bronze
@@ -31,6 +32,15 @@ Parámetros (widgets), con su valor por defecto:
 | `top_n` | `50` | clima |
 
 Cada carga queda en `bronze.ingestion_log`, y lo que no se pudo ingestar en `bronze.ingestion_rejects`.
+
+## Silver y Gold
+
+Después de Bronze, en este orden:
+
+1. `silver/build_silver`
+2. `gold/build_star` y `gold/build_training`, en cualquier orden. Los dos leen Silver.
+
+Esos tres notebooks no piden parámetros. Escriben en `delbo-paberolis-villanueva-de` y reemplazan las tablas. Las decisiones están en `capas/silver.md` y `capas/gold.md`.
 
 ## Setup local
 
@@ -62,4 +72,4 @@ conda activate de
 python scripts/connect.py
 ```
 
-Ejecuta `SELECT * FROM range(10)` e imprime las filas. No lee ni escribe tablas del catálogo.
+Imprime cuántas filas hay en las tablas Gold y cinco vuelos de la estrella. No escribe nada.
