@@ -4,11 +4,11 @@ Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databric
 
 ## Estructura
 
-- `bronze/`, `silver/`, `gold/`: notebooks de Databricks. Solo leen parámetros y llaman a una función.
-- `src/`: la lógica de cada capa, importable desde los notebooks y desde los tests.
+- `bronze/`, `silver/`, `gold/`: notebooks de Databricks. Cada uno tiene su transformación, con una celda de markdown que explica por qué antes del código.
+- `commons/`: lo que usan más de un notebook. El nombre de las tablas y el overwrite (`tables`), el id de lote (`batch`), el log de ingesta de Bronze (`audit`), el GET con reintentos (`http`) y la fecha cruda del vuelo (`flights`), que clima y feriados tienen que armar igual.
 - `gold/preguntas.sql`: las tres consultas de puntualidad, sobre la estrella.
-- `tests/`: pruebas que corren en la máquina local, sin cluster.
-- `capas/`: qué hace cada capa y por qué.
+- `tests/`: pruebas que corren en la máquina local, sin cluster. Importan las funciones puras de cada notebook.
+- `capas/`: qué hace cada capa, dónde está el código y por qué se tomó cada decisión.
 - `scripts/connect.py`: prueba de conexión al SQL warehouse.
 
 ## Bronze

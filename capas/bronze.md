@@ -1,14 +1,12 @@
 # Bronze: full load
 
-Decisiones de la capa Bronze para el trabajo de vuelos domésticos 2015. El catálogo es `delbo-paberolis-villanueva-de`. Los esquemas `bronze`, `silver` y `gold` ya existen y están vacíos. El volume `bronze.csv` ya tiene los tres archivos:
+Copia fiel de las fuentes, con trazabilidad de cada carga. El catálogo es `delbo-paberolis-villanueva-de`. Los esquemas ya existen. El volume `bronze.csv` tiene los tres archivos:
 
 - `/Volumes/delbo-paberolis-villanueva-de/bronze/csv/airlines.csv`
 - `/Volumes/delbo-paberolis-villanueva-de/bronze/csv/airports.csv`
-- `/Volumes/delbo-paberolis-villanueva-de/bronze/csv/flights.csv` (~592 MB)
+- `/Volumes/delbo-paberolis-villanueva-de/bronze/csv/flights.csv` (~592 MB, 5.819.079 filas)
 
-El orden es fijo. Primero los tres CSV pasan a tablas. Clima y feriados leen esas tablas y piden a la API solo lo que hace falta: ciudades de origen con vuelos, y feriados que caen en una fecha que existe en `flights`. No se llama por vuelo ni por hora.
-
-Cada corrida es un full load: vuelve a leer la fuente completa y hace overwrite. No hay modo incremental.
+El orden es fijo. Primero los tres CSV pasan a tablas. Clima y feriados leen esas tablas y piden a la API solo lo que hace falta. No se llama por vuelo ni por hora.
 
 ```mermaid
 flowchart LR
@@ -28,66 +26,73 @@ flowchart LR
   nager --> nb3 --> hol
 ```
 
-## Código
+Cada corrida es un full load: vuelve a leer la fuente completa y reemplaza la tabla. No hay modo incremental.
 
-Notebooks de Databricks (`.py` con `# Databricks notebook source`) en `bronze/`:
+## Cómo arranca una carga
 
-- `bronze/ingest_flights.py`
-- `bronze/ingest_weather.py`
-- `bronze/ingest_holidays.py`
+Decidimos que cada corrida reemplace la tabla entera y deje registro de lo que escribió y de lo que rechazó. No hay watermark: el dataset es un año cerrado y re-ejecutar no puede duplicar filas. El overwrite de Delta ocurre después de una lectura exitosa, así que un fallo deja el dato anterior.
 
-La escritura, el log y el armado de la URL viven en `src/bronze/`, para que el notebook sea solo el punto de entrada. Widgets, con default de este workspace:
+`resolve_batch_id` (`commons/batch.py`) pone el id del lote: el widget, o el timestamp UTC si viene vacío. `with_batch` (`commons/tables.py`) agrega `_batch_id` y `_ingested_at`. `overwrite` (`commons/tables.py`) hace el replace con `overwriteSchema` y devuelve cuántas filas quedaron. `audited_load` (`commons/audit.py`) envuelve esa escritura: si termina bien, appendea `ingestion_log` con estado `ok`; si falla o se cancela, deja el error en el log y en `ingestion_rejects`, y vuelve a lanzar la excepción para que el notebook falle. Captura `BaseException` a propósito: una corrida cancelada no puede quedar como exitosa. Los rechazos de esa tabla se reemplazan en cada corrida, así una corrida limpia no arrastra rechazos viejos.
 
-- `catalog` = `delbo-paberolis-villanueva-de`
-- `batch_id` = timestamp de la corrida si viene vacío
-- `volume_path` = `/Volumes/delbo-paberolis-villanueva-de/bronze/csv`
-- `start_date` / `end_date` = `2015-01-01` / `2015-12-31`
-- `top_n` = `50`
+El control de negocio no vive acá. Bronze solo registra líneas de CSV mal formadas y llamadas que fallan. Clave duplicada y aeropuerto inexistente se miran en Silver.
 
-## Tablas
+## Vuelos, aerolíneas y aeropuertos
 
-Todo en `{catalog}.bronze`. Los CSV se leen con header y sin inferir tipos: las columnas de origen quedan string. Solo se agregan `_source_file`, `_batch_id` y `_ingested_at`. Las tablas que vienen de una API llevan `_source_url` en lugar de `_source_file`.
+Notebook `bronze/ingest_flights.py`. Sin estas tres tablas no se llama a ninguna API.
 
-- `airlines`, `airports`, `flights`: overwrite completo del archivo. No se renombra, no se castea y no se corrigen los códigos de aeropuerto. Estas tres tablas son la entrada de los otros dos notebooks.
-- `weather_hourly`: una fila por aeropuerto de origen y hora local en la que sale al menos un vuelo. `local_time` es la hora de reloj del aeropuerto (`yyyy-mm-ddTHH:mm`), `time` es la etiqueta que devolvió la API, y las seis variables van tal como llegan. No se guarda el resto de las horas del año.
-- `weather_raw`: una fila por aeropuerto pedido, con la URL y el JSON crudo, para poder reprocesar sin volver a la API. Es la copia fiel; `weather_hourly` se deriva de esta tabla.
-- `holidays`: una fila por feriado cuya fecha aparece en `flights`, con los campos de la API sin renombrar. Una misma fecha puede tener varias filas (feriado federal y feriados estatales).
-- `ingestion_log`: append. Cada carga deja tabla destino, de dónde salió, cuándo, qué lote, cuántas filas escribió, cuántas rechazó y si falló. En la carga de feriados, `raw_response` guarda el JSON completo de la respuesta.
-- `ingestion_rejects`: los rechazos de cada tabla destino se reemplazan en cada corrida. Entran las líneas de CSV que no tienen las columnas del encabezado, con la línea cruda, y las cargas que fallan, con el error. Si la corrida sale limpia, no quedan rechazos viejos de esa tabla.
+Decidimos guardar el CSV como texto, con los nombres de columna de origen. No se castea, no se renombra y no se corrige el código de aeropuerto. Todo octubre de 2015 (486.165 vuelos) trae origen y destino como id numérico en lugar de IATA; el resto del año usa IATA. Eso se resuelve en Silver. Si Bronze lo "arreglara", no se podría cambiar la regla de limpieza y reprocesar.
 
-Si falta un archivo o una llamada falla después de los reintentos, el notebook registra el rechazo y falla. El dato anterior no se pisa con un snapshot a medias: el overwrite de Delta es atómico y ocurre solo después de una lectura exitosa.
+`load_flights` recorre los tres archivos del volume y llama a `load_csv` por cada uno. `load_csv` lee el encabezado, arma un esquema de strings más una columna `_corrupt_record`, y separa las líneas que no tienen las columnas del encabezado. Esas líneas no entran a la tabla: van a `ingestion_rejects` con la línea cruda. El resto se escribe con `overwrite` en `airlines`, `airports` y `flights`, más `_source_file`. Así no se pierde una línea mala en silencio y tampoco se inventa un tipo.
 
-Lo que se vio en los datos reales del volume:
+`airports.csv` tiene 322 aeropuertos. Tres no tienen coordenada: ECP, PBG y UST.
 
-- `flights.csv` tiene 5.819.079 filas. Todo octubre de 2015 (486.165 vuelos) trae origen y destino como id numérico en lugar de código IATA. El resto del año usa IATA.
-- `airports.csv` tiene 322 aeropuertos. Tres no tienen coordenada: ECP, PBG y UST.
-
-## Vuelos
-
-Lee los tres CSV del volume y reemplaza `airlines`, `airports` y `flights`. Sin estas tablas no se llama a ninguna API.
+Defaults: `catalog` = `delbo-paberolis-villanueva-de`, `volume_path` = `/Volumes/delbo-paberolis-villanueva-de/bronze/csv`.
 
 ## Clima
 
-Corre después de vuelos y solo usa esas tablas.
+Notebook `bronze/ingest_weather.py`. Corre después de vuelos y solo usa esas tablas. `load_weather` pide el clima y reemplaza `weather_raw` y `weather_hourly`.
 
-Qué se pide. Los 50 aeropuertos de origen con más vuelos que existan en `airports` y tengan latitud y longitud. Son ciudades de vuelo: un aeropuerto que no aparece como origen no se consulta, y los ids numéricos del CSV tampoco, porque no tienen coordenada. Sin ese filtro, dos ids numéricos de octubre entrarían al top 50 y ocuparían el lugar de dos aeropuertos reales. El tope de 50 es el recorte del enunciado para no gastar la cuota.
+Decidimos consultar solo los 50 aeropuertos de origen con más vuelos. El enunciado recorta así para no gastar la cuota. Entran los que existen en `airports` y tienen latitud y longitud. Un id numérico de octubre no tiene coordenada y no ocupa un lugar del ranking. Un aeropuerto que no es origen tampoco se consulta. ECP, PBG y UST quedan afuera por la misma razón.
 
-Cómo se pide. Una llamada por aeropuerto a `https://archive-api.open-meteo.com/v1/archive`, con `timezone=auto` y las variables `temperature_2m`, `precipitation`, `snowfall`, `wind_speed_10m`, `wind_gusts_10m`, `cloud_cover`. La API devuelve una serie horaria; no acepta una hora suelta. Por eso no se hace una request por hora ni por vuelo. El rango de fechas es el de las salidas de ese aeropuerto, con un día de margen a cada lado (ver la hora local, abajo).
+`top_origins` agrupa `flights` por `ORIGIN_AIRPORT` y cruza con las coordenadas. `coordinates_by_code` descarta latitud o longitud vacía. `select_top_origins` ordena por cantidad descendente y, en empate, por código, y se queda con `top_n`. Esa función no usa Spark: `tests/test_airports.py` la corre en la máquina local. El default de `top_n` es 50.
 
-La hora local. Con `timezone=auto`, Open-Meteo no devuelve la hora de reloj: etiqueta toda la serie con un offset fijo y no aplica el horario de verano. Atlanta, por ejemplo, llega con `GMT-5` también en julio, cuando el reloj local está en UTC-4. `SCHEDULED_DEPARTURE` sí es hora de reloj. Para alinearlas, cada hora de la API se pasa a UTC con `utc_offset_seconds` y de ahí a la zona horaria del aeropuerto (`timezone` de la respuesta). El resultado es `local_time`. El margen de un día existe por esto: en horario de verano, la primera hora de reloj del rango queda etiquetada en el día anterior.
+Decidimos una llamada por aeropuerto, no por vuelo ni por hora. La API de archivo devuelve la serie horaria del rango; pedir una hora suelta no reduce el costo y multiplicaría las llamadas. `archive_url` arma `https://archive-api.open-meteo.com/v1/archive` con `timezone=auto` y las variables `temperature_2m`, `precipitation`, `snowfall`, `wind_speed_10m`, `wind_gusts_10m`, `cloud_cover`.
 
-Qué se guarda. De esa serie se deja una sola fila por hora local, y solo si en `flights` hay al menos una salida programada de ese aeropuerto en esa hora. Las seis variables quedan en esa fila. El resto de las horas se descarta. El día que termina el horario de verano (1 de noviembre de 2015) la 01:00 local ocurre dos veces; se conserva la primera, para que aeropuerto + hora local sea única.
+`call_weight` estima el costo con la cota de Open-Meteo de 2023: días / 14 por variables / 10, con un piso de 1. Seis variables y un año pesan cerca de 15,7; 50 aeropuertos, cerca de 790 de las 10.000 diarias. `seconds_between_calls` espera `60 * peso / 600` segundos, unos 1,6 s, para no pasar las 600 por minuto. `fetch_weather` imprime ese costo, llama y duerme entre pedidos. `fetch` (`commons/http.py`) hace el GET y devuelve el cuerpo crudo. Reintenta hasta 4 veces ante HTTP 429, errores 5xx y fallas de red, con esperas de 15, 30 y 60 s. Otro 4xx corta en el primer intento: el pedido está mal y repetirlo gasta cuota.
 
-Cuota. El enunciado fija 600 llamadas por minuto, 5.000 por hora y 10.000 por día, medidas por peso. Un año de un aeropuerto pesa unas 15,7 llamadas, así que el full load de 50 consume cerca de 790 de las 10.000 diarias. Antes de llamar, el notebook imprime ese costo. Entre llamadas espera lo que indica el peso (unos 1,6 s) para no pasar las 600 por minuto, de modo que solo las esperas suman unos 80 segundos. Ante HTTP 429, error 5xx o falla de red reintenta hasta 4 veces, con esperas de 15, 30 y 60 s. Cada corrida vuelve a pedir las 50 y reemplaza `weather_raw` y `weather_hourly`.
+Decidimos pedir un día de margen a cada lado del rango de salidas de ese aeropuerto. `timezone=auto` etiqueta toda la serie con un offset fijo y no aplica el horario de verano. En verano, la primera hora de reloj queda etiquetada en el día anterior y sin el margen no vendría. `_request_range` suma ese día.
+
+Decidimos guardar la hora de reloj, no la etiqueta de la API. `SCHEDULED_DEPARTURE` es hora de reloj del aeropuerto. `_local_time` toma el timestamp sin zona, le resta `utc_offset_seconds` y lo convierte a la zona `timezone` de la respuesta. El resultado, `local_time`, es `yyyy-mm-ddTHH:mm` y se puede igualar con la salida programada. Se usa timestamp sin zona para no depender de la zona de la sesión de Spark. `hourly_rows` abre el JSON en una fila por hora y aplica esa conversión.
+
+Decidimos no guardar el año completo. De la serie se deja una fila por hora local en la que hay al menos una salida programada. `departure_hours` hace un semi-join con las horas de `flights`. La fecha y la hora de esa salida las arman `flight_date` y `departure_hour` (`commons/flights.py`), las mismas que usan los feriados, para que las dos fuentes hablen de los mismos días. El JSON crudo queda en `weather_raw` para poder rearmar `weather_hourly` sin volver a la API.
+
+El 1 de noviembre de 2015 la 01:00 local ocurre dos veces, porque termina el horario de verano. Decidimos quedarnos con la primera según el `time` de la API, para que aeropuerto + hora local sea única. Eso también lo hace `departure_hours`.
+
+`weather_hourly` queda con `local_time` (hora de reloj), `time` (etiqueta de la API) y las seis variables tal como llegan. Cada corrida vuelve a pedir los 50.
 
 ## Feriados
 
-Una sola llamada a `https://date.nager.at/api/v3/PublicHolidays/2015/US`. De la respuesta se conservan únicamente los feriados cuya fecha existe en `flights`. Es la fuente opcional F3. Si el rango de fechas abarcara más de un año, se hace una llamada por año.
+Notebook `bronze/ingest_holidays.py`. Es la fuente opcional F3.
+
+Decidimos una llamada por año, y quedarnos solo con los feriados cuya fecha aparece en `flights`. Un feriado de un día sin vuelos no se puede unir con nada. Para este trabajo el rango es 2015 y la llamada es una sola: `https://date.nager.at/api/v3/PublicHolidays/2015/US`.
+
+`load_holidays` arma las URLs, filtra los vuelos con `flights_in_range` (`commons/flights.py`) y arma el conjunto de fechas con `flight_date`. `fetch` trae el JSON. Se descartan los feriados fuera de esas fechas. Los campos no se renombran: cuál es nacional lo decide Silver, con `global`. La respuesta completa queda en `ingestion_log.raw_response`, para poder rearmar la tabla sin volver a la API. Una misma fecha puede tener varias filas (feriado federal y feriados estatales).
+
+## Qué queda escrito
+
+Todo en `{catalog}.bronze`. Los CSV agregan `_source_file`, `_batch_id` y `_ingested_at`. Las tablas de API llevan `_source_url` en lugar de `_source_file`.
+
+- `airlines`, `airports`, `flights`: overwrite completo del archivo.
+- `weather_raw`: una fila por aeropuerto pedido, con la URL y el JSON crudo.
+- `weather_hourly`: una fila por aeropuerto de origen y hora local con al menos una salida.
+- `holidays`: una fila por feriado cuya fecha aparece en `flights`.
+- `ingestion_log`: append. Tabla destino, origen, tiempos, lote, filas escritas, filas rechazadas y si falló.
+- `ingestion_rejects`: reemplazo por tabla destino. Líneas de CSV mal formadas, o el error si la carga falló.
+
+Si falta un archivo o una llamada falla después de los reintentos, el notebook registra el rechazo y falla.
 
 ## Pruebas
 
-El enunciado pide pruebas de la transformación y deja el alcance al grupo. El mínimo es un test local, sin cluster, de la función que elige los 50 orígenes con coordenada. Esa decisión cambia a qué ciudades se les pide clima. Está en `tests/test_airports.py` y se corre con `pytest`.
-
-## Plata y Gold
+El enunciado pide pruebas de la transformación y deja el alcance al grupo. El mínimo de esta capa es el ranking de los 50 orígenes con coordenada, `select_top_origins`, en `tests/test_airports.py`. Se corre con `pytest`, sin cluster.
 
 Silver y Gold están en `capas/silver.md` y `capas/gold.md`. Gold lee Silver, no Bronze.

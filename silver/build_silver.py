@@ -2,31 +2,309 @@
 # MAGIC %md
 # MAGIC # Silver
 # MAGIC
-# MAGIC Full load desde Bronze. Tipa vuelos, aerolíneas, aeropuertos, clima y feriados, y resuelve
-# MAGIC el código IATA de cada aeropuerto. Los códigos numéricos de octubre quedan nulos y se
-# MAGIC conserva el valor crudo.
+# MAGIC Full load desde Bronze. Publica la visión conformada: tipos, claves y nombres de negocio.
+# MAGIC Gold no lee Bronze.
 # MAGIC
-# MAGIC Al final escribe `quality_results` con tres controles. Un control que no pasa queda
-# MAGIC registrado; no corta la corrida.
+# MAGIC No se tira ningún vuelo. Cancelados, desviados y los de octubre siguen en `flights`: el
+# MAGIC grano es el vuelo programado, el mismo que va a pedir la tabla de hechos.
+# MAGIC
+# MAGIC El id numérico de octubre no se traduce. Esos vuelos quedan con `origin_airport_code` y
+# MAGIC `destination_airport_code` nulos, y el valor original en las columnas `*_raw`. El mapa de
+# MAGIC ids del BTS no vino en las tres fuentes, así que no se inventa.
+# MAGIC
+# MAGIC Los controles se registran en `quality_results` y no frenan el job. Los códigos de octubre
+# MAGIC no tienen aeropuerto en el catálogo: eso es un dato de la fuente, no un fallo de la carga.
+# MAGIC Si ese control cortara el pipeline, Gold no se podría construir.
 
 # COMMAND ----------
 
 import os
 import sys
 
-# El notebook corre desde silver/. El paquete src vive en la raíz del repo.
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+
+# El notebook corre desde silver/. commons vive en la raíz del repo.
 sys.path.insert(0, os.path.dirname(os.getcwd()))
 
-from src.bronze.audit import resolve_batch_id
-from src.silver.build import build_silver
-from src.tables import qualified
+from commons.batch import resolve_batch_id
+from commons.tables import overwrite, qualified, with_batch
 
 CATALOG = "delbo-paberolis-villanueva-de"
 
+FLIGHT_KEY = (
+    "flight_date",
+    "airline_code",
+    "flight_number",
+    "origin_airport_raw",
+    "destination_airport_raw",
+    "scheduled_departure",
+)
+
 # COMMAND ----------
 
-build_silver(spark, CATALOG, resolve_batch_id(""))
+# MAGIC %md
+# MAGIC ## La hora 2400 es medianoche
+# MAGIC
+# MAGIC Aparece en los horarios reales del CSV. Se guarda como hora 0 y minuto 0 para poder unir
+# MAGIC con el clima, que está en horas 0 a 23. La misma regla está en Python puro, abajo, para
+# MAGIC probarla sin Spark (`tests/test_gold_rules.py`), y en la transformación de vuelos.
 
 # COMMAND ----------
 
-display(spark.table(qualified(CATALOG, "silver", "quality_results")))
+def _padded(hhmm: str) -> str:
+    return hhmm.zfill(4)
+
+
+def scheduled_hour(hhmm: str) -> int:
+    """Hora de 0 a 23. 2400 se toma como las 00."""
+    padded = _padded(hhmm)
+    if padded == "2400":
+        return 0
+    return int(padded[:2])
+
+
+def scheduled_minute(hhmm: str) -> int:
+    """Minuto de 0 a 59. 2400 se toma como las 00:00."""
+    padded = _padded(hhmm)
+    if padded == "2400":
+        return 0
+    return int(padded[2:])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Catálogos
+# MAGIC
+# MAGIC Aerolínea y aeropuerto se renombran a clave de negocio. Latitud y longitud pasan a double;
+# MAGIC si venían vacías, quedan nulas. ECP, PBG y UST siguen en la dimensión aunque no recibieron
+# MAGIC clima en Bronze.
+# MAGIC
+# MAGIC En feriados, `is_federal` copia `global` de Nager.Date. Un feriado de algunos estados queda
+# MAGIC en falso y no entra al calendario ni a las predictoras.
+# MAGIC
+# MAGIC En clima, las seis mediciones cambian de nombre y `local_time` se parte en fecha y hora.
+# MAGIC `precipitation_mm` y `snowfall_cm` siguen siendo el acumulado de la hora previa, que es lo
+# MAGIC que devuelve Open-Meteo. Correrlas una hora sería otra decisión, y el enunciado pide tenerla
+# MAGIC presente al unir con la salida.
+
+# COMMAND ----------
+
+def conform_airlines(airlines: DataFrame) -> DataFrame:
+    """Una fila por aerolínea. Clave airline_code."""
+    return airlines.select(
+        F.col("IATA_CODE").alias("airline_code"),
+        F.col("AIRLINE").alias("airline_name"),
+    )
+
+
+def conform_airports(airports: DataFrame) -> DataFrame:
+    """Una fila por aeropuerto. La latitud y la longitud quedan en double; si venían vacías, nulas."""
+    return airports.select(
+        F.col("IATA_CODE").alias("airport_code"),
+        F.col("AIRPORT").alias("airport_name"),
+        F.col("CITY").alias("city"),
+        F.col("STATE").alias("state"),
+        F.col("COUNTRY").alias("country"),
+        F.col("LATITUDE").cast("double").alias("latitude"),
+        F.col("LONGITUDE").cast("double").alias("longitude"),
+    )
+
+
+def conform_holidays(holidays: DataFrame) -> DataFrame:
+    """Una fila por feriado. is_federal marca los que Nager.Date publica como nacionales."""
+    return holidays.select(
+        F.to_date("date").alias("holiday_date"),
+        F.col("localName").alias("local_name"),
+        F.col("name").alias("name"),
+        F.col("countryCode").alias("country_code"),
+        F.col("global").cast("boolean").alias("is_federal"),
+        F.col("types").alias("types"),
+    )
+
+
+def conform_weather(weather: DataFrame) -> DataFrame:
+    """Una fila por aeropuerto y hora local. Las seis mediciones quedan en double."""
+    return weather.select(
+        "airport_code",
+        F.to_date(F.substring("local_time", 1, 10)).alias("weather_date"),
+        F.substring("local_time", 12, 2).cast("int").alias("weather_hour"),
+        F.col("local_time").alias("weather_local_time"),
+        F.col("temperature_2m").alias("temperature_c"),
+        F.col("precipitation").alias("precipitation_mm"),
+        F.col("snowfall").alias("snowfall_cm"),
+        F.col("wind_speed_10m").alias("wind_speed_kmh"),
+        F.col("wind_gusts_10m").alias("wind_gusts_kmh"),
+        F.col("cloud_cover").alias("cloud_cover_pct"),
+        "timezone",
+    )
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Vuelos
+# MAGIC
+# MAGIC La fecha sale de año, mes y día. La salida programada se rellena a cuatro dígitos y `2400`
+# MAGIC pasa a hora 0, minuto 0. `departure_local_time` queda como `yyyy-mm-ddTHH:00`, la misma
+# MAGIC forma que `weather_local_time`, para unir el vuelo con el clima de su hora de salida.
+# MAGIC
+# MAGIC El código IATA se resuelve con un left join a aeropuertos. Si el origen o el destino no
+# MAGIC está en el catálogo, la columna tipada queda nula y la cruda conserva el valor. La clave
+# MAGIC natural incluye el destino crudo: sin él, dos vuelos distintos comparten el resto de los
+# MAGIC campos. Los flags salen de comparar el texto `"1"`. Las demoras se castean a entero.
+
+# COMMAND ----------
+
+def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
+    """Una fila por vuelo programado, con tipos y con el código IATA resuelto."""
+    known = airports.select(F.col("airport_code").alias("_airport_code"))
+    departure = F.lpad("SCHEDULED_DEPARTURE", 4, "0")
+    hour = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 1, 2).cast("int"))
+    minute = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 3, 2).cast("int"))
+    flight_date = F.to_date(F.concat_ws("-", "YEAR", F.lpad("MONTH", 2, "0"), F.lpad("DAY", 2, "0")))
+
+    coded = flights.join(
+        known.select(F.col("_airport_code").alias("_origin_code")),
+        F.col("ORIGIN_AIRPORT") == F.col("_origin_code"),
+        "left",
+    ).join(
+        known.select(F.col("_airport_code").alias("_destination_code")),
+        F.col("DESTINATION_AIRPORT") == F.col("_destination_code"),
+        "left",
+    )
+    return coded.select(
+        flight_date.alias("flight_date"),
+        F.col("YEAR").cast("int").alias("year"),
+        F.col("MONTH").cast("int").alias("month"),
+        F.col("DAY").cast("int").alias("day"),
+        F.col("DAY_OF_WEEK").cast("int").alias("day_of_week"),
+        F.col("AIRLINE").alias("airline_code"),
+        F.col("FLIGHT_NUMBER").cast("int").alias("flight_number"),
+        F.col("TAIL_NUMBER").alias("tail_number"),
+        F.col("_origin_code").alias("origin_airport_code"),
+        F.col("_destination_code").alias("destination_airport_code"),
+        F.col("ORIGIN_AIRPORT").alias("origin_airport_raw"),
+        F.col("DESTINATION_AIRPORT").alias("destination_airport_raw"),
+        departure.alias("scheduled_departure"),
+        hour.alias("scheduled_departure_hour"),
+        minute.alias("scheduled_departure_minute"),
+        F.lpad("SCHEDULED_ARRIVAL", 4, "0").alias("scheduled_arrival"),
+        F.concat(
+            F.date_format(flight_date, "yyyy-MM-dd"),
+            F.lit("T"),
+            F.lpad(hour.cast("string"), 2, "0"),
+            F.lit(":00"),
+        ).alias("departure_local_time"),
+        F.col("SCHEDULED_TIME").cast("int").alias("scheduled_time_minutes"),
+        F.col("DISTANCE").cast("int").alias("distance_miles"),
+        F.lpad("DEPARTURE_TIME", 4, "0").alias("departure_time"),
+        F.col("DEPARTURE_DELAY").cast("int").alias("departure_delay_minutes"),
+        F.col("TAXI_OUT").cast("int").alias("taxi_out_minutes"),
+        F.lpad("WHEELS_OFF", 4, "0").alias("wheels_off"),
+        F.col("ELAPSED_TIME").cast("int").alias("elapsed_time_minutes"),
+        F.col("AIR_TIME").cast("int").alias("air_time_minutes"),
+        F.lpad("WHEELS_ON", 4, "0").alias("wheels_on"),
+        F.col("TAXI_IN").cast("int").alias("taxi_in_minutes"),
+        F.lpad("ARRIVAL_TIME", 4, "0").alias("arrival_time"),
+        F.col("ARRIVAL_DELAY").cast("int").alias("arrival_delay_minutes"),
+        (F.col("DIVERTED") == "1").alias("is_diverted"),
+        (F.col("CANCELLED") == "1").alias("is_cancelled"),
+        F.nullif(F.trim("CANCELLATION_REASON"), F.lit("")).alias("cancellation_reason"),
+        F.col("AIR_SYSTEM_DELAY").cast("int").alias("air_system_delay_minutes"),
+        F.col("SECURITY_DELAY").cast("int").alias("security_delay_minutes"),
+        F.col("AIRLINE_DELAY").cast("int").alias("airline_delay_minutes"),
+        F.col("LATE_AIRCRAFT_DELAY").cast("int").alias("late_aircraft_delay_minutes"),
+        F.col("WEATHER_DELAY").cast("int").alias("weather_delay_minutes"),
+    )
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Controles
+# MAGIC
+# MAGIC Cuentan filas, no las borran. La clave nula mira las seis columnas de la clave natural. La
+# MAGIC duplicada agrupa por esas seis y cuenta grupos con más de una fila. El tercer control suma
+# MAGIC aerolíneas que no están en `airlines` y vuelos con origen o destino nulo. `passed` es
+# MAGIC verdadero cuando `failed_rows` es 0.
+# MAGIC
+# MAGIC En la corrida de referencia los dos primeros controles dieron 0. El tercero dio 486.165,
+# MAGIC todos los vuelos de octubre. El notebook muestra el resultado y sigue.
+
+# COMMAND ----------
+
+def quality_results(spark: SparkSession, catalog: str) -> DataFrame:
+    """Tres controles sobre lo que quedó escrito en Silver."""
+    flights = spark.table(qualified(catalog, "silver", "flights"))
+    airlines = spark.table(qualified(catalog, "silver", "airlines"))
+    airports = spark.table(qualified(catalog, "silver", "airports"))
+
+    null_key = flights.where(
+        F.col("flight_date").isNull()
+        | F.col("airline_code").isNull()
+        | F.col("flight_number").isNull()
+        | F.col("origin_airport_raw").isNull()
+        | F.col("destination_airport_raw").isNull()
+        | F.col("scheduled_departure").isNull()
+    ).count()
+    duplicated = flights.groupBy(*FLIGHT_KEY).count().where(F.col("count") > 1).count()
+    unknown_airline = flights.join(airlines, "airline_code", "left_anti").count()
+    unresolved_airport = flights.where(
+        F.col("origin_airport_code").isNull() | F.col("destination_airport_code").isNull()
+    ).count()
+    unknown_reference = unknown_airline + unresolved_airport
+
+    rows = [
+        ("clave_natural_nula", null_key),
+        ("clave_natural_duplicada", duplicated),
+        ("aerolinea_o_aeropuerto_inexistente", unknown_reference),
+    ]
+    return spark.createDataFrame(rows, "rule STRING, failed_rows LONG").withColumn(
+        "passed", F.col("failed_rows") == 0
+    )
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Escritura
+# MAGIC
+# MAGIC Primero aerolíneas, aeropuertos, feriados y clima. Después los vuelos, usando el dataframe
+# MAGIC de aeropuertos ya conformado. Al final, `quality_results`. Cada tabla se reemplaza con
+# MAGIC overwrite de Delta. El notebook no pide parámetros: escribe en el catálogo de arriba.
+
+# COMMAND ----------
+
+def _write(spark, catalog: str, batch_id: str, table: str, df: DataFrame) -> None:
+    rows = overwrite(with_batch(df, batch_id), qualified(catalog, "silver", table))
+    print(f"silver.{table}: {rows} filas")
+
+
+def build_silver(spark: SparkSession, catalog: str, batch_id: str) -> None:
+    """Reemplaza las tablas de Silver. Primero las dimensiones, después los vuelos y los controles."""
+    spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.silver")
+
+    airlines = conform_airlines(spark.table(qualified(catalog, "bronze", "airlines")))
+    airports = conform_airports(spark.table(qualified(catalog, "bronze", "airports")))
+    holidays = conform_holidays(spark.table(qualified(catalog, "bronze", "holidays")))
+    weather = conform_weather(spark.table(qualified(catalog, "bronze", "weather_hourly")))
+    _write(spark, catalog, batch_id, "airlines", airlines)
+    _write(spark, catalog, batch_id, "airports", airports)
+    _write(spark, catalog, batch_id, "holidays", holidays)
+    _write(spark, catalog, batch_id, "weather_hourly", weather)
+
+    flights = conform_flights(spark.table(qualified(catalog, "bronze", "flights")), airports)
+    _write(spark, catalog, batch_id, "flights", flights)
+    _write(spark, catalog, batch_id, "quality_results", quality_results(spark, catalog))
+
+
+def run_notebook() -> None:
+    batch_id = resolve_batch_id("")
+    build_silver(spark, CATALOG, batch_id)
+    display(spark.table(qualified(CATALOG, "silver", "quality_results")))
+
+
+try:
+    dbutils
+except NameError:
+    pass
+else:
+    run_notebook()

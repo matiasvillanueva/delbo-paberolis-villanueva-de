@@ -1,7 +1,6 @@
-from src.gold.categories import precipitation_category, wind_category
-from src.gold.history import prior_delay_rates
-from src.gold.splits import dataset_split
-from src.silver.schedule import scheduled_hour, scheduled_minute
+from gold.build_star import precipitation_category, wind_category
+from gold.build_training import dataset_split, prior_delay_rates
+from silver.build_silver import scheduled_hour, scheduled_minute
 
 
 def test_scheduled_hour_treats_2400_as_midnight():

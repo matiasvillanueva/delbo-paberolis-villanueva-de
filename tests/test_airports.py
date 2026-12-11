@@ -1,4 +1,4 @@
-from src.bronze.airports import (
+from bronze.ingest_weather import (
     OriginStats,
     WeatherTarget,
     coordinates_by_code,

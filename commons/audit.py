@@ -1,4 +1,8 @@
-"""Trazabilidad de cada carga: qué se cargó (ingestion_log) y qué no se pudo cargar (ingestion_rejects)."""
+"""Trazabilidad de cada carga de Bronze: qué se cargó y qué no se pudo cargar.
+
+Los tres notebooks de Bronze envuelven su escritura con `audited_load`. Silver y Gold
+no lo usan: sus controles viven en sus propias tablas.
+"""
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -7,8 +11,10 @@ from datetime import datetime, timezone
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from src.bronze.config import INGESTION_LOG, INGESTION_REJECTS
-from src.bronze.tables import table_name
+from commons.tables import qualified
+
+INGESTION_LOG = "ingestion_log"
+INGESTION_REJECTS = "ingestion_rejects"
 
 LOG_SCHEMA = (
     "batch_id STRING, target_table STRING, source_uri STRING, started_at TIMESTAMP, "
@@ -32,16 +38,11 @@ class Reject:
 
 @dataclass
 class Load:
-    """Resultado de una carga. El código que carga lo completa dentro de `audited_load`."""
+    """Resultado de una carga. El notebook lo completa dentro de `audited_load`."""
 
     rows_written: int = 0
     rejects: list[Reject] = field(default_factory=list)
     raw_response: str | None = None
-
-
-def resolve_batch_id(value: str) -> str:
-    """Lote de la corrida: el que llega por parámetro o, si viene vacío, el timestamp UTC actual."""
-    return value.strip() or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 @contextmanager
@@ -52,7 +53,8 @@ def audited_load(
 
     Los rechazos de la tabla destino se reemplazan en cada corrida, así una corrida limpia
     no deja rechazos viejos. Si la carga falla, el error queda como rechazo y en el log, y
-    la excepción sigue su curso para que el notebook falle.
+    la excepción sigue su curso para que el notebook falle. El overwrite de la tabla de
+    datos ocurre dentro del bloque, después de leer; el log se escribe en el `finally`.
     """
     started_at = datetime.now(timezone.utc)
     load = Load()
@@ -88,7 +90,7 @@ def audited_load(
 def batch_log(spark: SparkSession, catalog: str, batch_id: str) -> DataFrame:
     """Resumen de las cargas de un lote, sin la respuesta cruda."""
     return (
-        spark.table(table_name(catalog, INGESTION_LOG))
+        spark.table(qualified(catalog, "bronze", INGESTION_LOG))
         .where(F.col("batch_id") == batch_id)
         .drop("raw_response")
         .orderBy("started_at")
@@ -96,7 +98,7 @@ def batch_log(spark: SparkSession, catalog: str, batch_id: str) -> DataFrame:
 
 
 def _replace_rejects(spark, catalog, batch_id, target_table, rejected_at, rejects) -> None:
-    name = table_name(catalog, INGESTION_REJECTS)
+    name = qualified(catalog, "bronze", INGESTION_REJECTS)
     spark.sql(f"CREATE TABLE IF NOT EXISTS {name} ({REJECTS_SCHEMA}) USING DELTA")
     rows = [
         (batch_id, target_table, reject.source_uri, rejected_at, reject.reason, reject.raw_record)
@@ -112,6 +114,6 @@ def _replace_rejects(spark, catalog, batch_id, target_table, rejected_at, reject
 
 
 def _append_log(spark, catalog, row) -> None:
-    name = table_name(catalog, INGESTION_LOG)
+    name = qualified(catalog, "bronze", INGESTION_LOG)
     spark.sql(f"CREATE TABLE IF NOT EXISTS {name} ({LOG_SCHEMA}) USING DELTA")
     spark.createDataFrame([row], LOG_SCHEMA).write.format("delta").mode("append").saveAsTable(name)

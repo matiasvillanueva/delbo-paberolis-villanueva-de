@@ -1,10 +1,13 @@
-"""GET con reintentos para las APIs externas."""
+"""GET con reintentos. Lo usan el clima y los feriados."""
 
 import time
 
 import requests
 
-from src.bronze.config import HTTP_BACKOFF_SECONDS, HTTP_MAX_ATTEMPTS, HTTP_TIMEOUT_SECONDS
+HTTP_TIMEOUT_SECONDS = 60
+HTTP_MAX_ATTEMPTS = 4
+# Espera antes del primer reintento; se duplica en cada intento (15, 30, 60 s).
+HTTP_BACKOFF_SECONDS = 15
 
 
 class FetchError(RuntimeError):
