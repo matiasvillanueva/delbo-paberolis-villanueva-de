@@ -4,15 +4,16 @@
 # MAGIC
 # MAGIC Corre después de `ingest_flights`. Elige los `top_n` aeropuertos de origen con más vuelos
 # MAGIC que tienen coordenada y hace **una llamada por aeropuerto**, con el rango de fechas en que
-# MAGIC tiene salidas. No se llama por vuelo ni por hora: la API de archivo devuelve la serie
-# MAGIC horaria del rango, y pedir una hora suelta no reduce el costo.
+# MAGIC tiene salidas. La API devuelve la serie horaria completa. De esa serie se conserva
+# MAGIC una medición cada 6 horas, en punto: 00, 06, 12 y 18. No se pide ni se guarda el clima
+# MAGIC por vuelo ni por cada hora.
 # MAGIC
 # MAGIC Cada corrida vuelve a pedir todo y reemplaza dos tablas:
 # MAGIC
 # MAGIC - `weather_raw`: el JSON crudo de cada aeropuerto y la URL pedida. Sirve para rearmar
 # MAGIC   `weather_hourly` sin volver a la API.
-# MAGIC - `weather_hourly`: una fila por aeropuerto y hora local en la que sale al menos un vuelo.
-# MAGIC   No se guarda el año completo, solo las horas con salida programada.
+# MAGIC - `weather_hourly`: una fila por aeropuerto y bloque de 6 horas en el que sale al menos
+# MAGIC   un vuelo. El vuelo de las 07 usa el clima de las 06.
 # MAGIC
 # MAGIC Un id numérico de octubre no tiene coordenada y no ocupa un lugar del ranking. Un
 # MAGIC aeropuerto que no es origen tampoco se consulta. ECP, PBG y UST no tienen coordenada en
@@ -36,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.getcwd()))
 
 from commons.audit import audited_load, batch_log
 from commons.batch import resolve_batch_id
-from commons.flights import departure_hour, flight_date, flights_in_range
+from commons.flights import departure_slot, flight_date, flights_in_range
 from commons.http import fetch
 from commons.tables import overwrite, qualified, with_batch
 
@@ -229,9 +230,9 @@ def fetch_weather(targets: list[WeatherTarget]) -> list[tuple[str, str, str]]:
 # MAGIC la zona `timezone` de la respuesta. El resultado es `yyyy-mm-ddTHH:mm`, comparable con la
 # MAGIC salida programada. Se usa timestamp sin zona para no depender de la zona de la sesión.
 # MAGIC
-# MAGIC `departure_hours` deja las horas en las que `flights` tiene una salida de ese aeropuerto.
-# MAGIC El 1 de noviembre de 2015 la 01:00 local ocurre dos veces (fin del horario de verano). Se
-# MAGIC conserva la primera según el `time` de la API, para que aeropuerto + hora local sea única.
+# MAGIC `departure_hours` deja las 00, 06, 12 y 18 en las que el bloque tiene al menos una
+# MAGIC salida. La salida se baja a ese bloque con `departure_slot`. Si la misma hora local
+# MAGIC aparece dos veces, se conserva la primera según el `time` de la API.
 
 # COMMAND ----------
 
@@ -265,13 +266,15 @@ def hourly_rows(raw: DataFrame) -> DataFrame:
 
 
 def departure_hours(hours: DataFrame, flights: DataFrame) -> DataFrame:
-    """Deja una fila por aeropuerto y hora local en la que sale al menos un vuelo."""
+    """Deja el clima de las 00, 06, 12 y 18 si en ese bloque sale al menos un vuelo."""
+    clock_hour = F.substring("local_time", 12, 2).cast("int")
+    marks = hours.where(clock_hour.isin(0, 6, 12, 18))
     departures = flights.select(
-        F.col("ORIGIN_AIRPORT").alias("airport_code"), departure_hour().alias("local_time")
+        F.col("ORIGIN_AIRPORT").alias("airport_code"), departure_slot().alias("local_time")
     ).distinct()
     occurrence = Window.partitionBy("airport_code", "local_time").orderBy("time")
     return (
-        hours.join(departures, ["airport_code", "local_time"], "left_semi")
+        marks.join(departures, ["airport_code", "local_time"], "left_semi")
         .withColumn("_occurrence", F.row_number().over(occurrence))
         .where(F.col("_occurrence") == 1)
         .drop("_occurrence")

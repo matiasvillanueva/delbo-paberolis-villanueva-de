@@ -6,9 +6,11 @@ Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databric
 
 - `bronze/`, `silver/`, `gold/`: notebooks de Databricks. Cada uno tiene su transformación, con una celda de markdown que explica por qué antes del código.
 - `commons/`: lo que usan más de un notebook. El nombre de las tablas y el overwrite (`tables`), el id de lote (`batch`), el log de ingesta de Bronze (`audit`), el GET con reintentos (`http`) y la fecha cruda del vuelo (`flights`), que clima y feriados tienen que armar igual.
-- `gold/preguntas.sql`: las tres consultas de puntualidad, sobre la estrella.
+- `gold/queries.sql`: las tres consultas de puntualidad, sobre la estrella.
 - `tests/`: pruebas que corren en la máquina local, sin cluster. Importan las funciones puras de cada notebook.
-- `capas/`: qué hace cada capa, dónde está el código y por qué se tomó cada decisión.
+- `layers/`: qué hace cada capa, dónde está el código y por qué se tomó cada decisión.
+- `deliverables/`: informe, diccionario de Gold y las tres consultas con su resultado.
+- `doc/assignment.pdf`: enunciado del trabajo.
 - `scripts/connect.py`: prueba de conexión al SQL warehouse.
 
 ## Bronze
@@ -40,7 +42,7 @@ Después de Bronze, en este orden:
 1. `silver/build_silver`
 2. `gold/build_star` y `gold/build_training`, en cualquier orden. Los dos leen Silver.
 
-Esos tres notebooks no piden parámetros. Escriben en `delbo-paberolis-villanueva-de` y reemplazan las tablas. Las decisiones están en `capas/silver.md` y `capas/gold.md`.
+Esos tres notebooks no piden parámetros. Escriben en `delbo-paberolis-villanueva-de` y reemplazan las tablas. Las decisiones están en `layers/silver.md` y `layers/gold.md`.
 
 ## Setup local
 

@@ -1,6 +1,13 @@
+from commons.flights import slot_hour
 from gold.build_star import precipitation_category, wind_category
 from gold.build_training import dataset_split, prior_delay_rates
 from silver.build_silver import scheduled_hour, scheduled_minute
+
+
+def test_slot_hour_floors_to_six_hours():
+    assert [slot_hour(hour) for hour in (0, 5, 6, 11, 12, 17, 18, 23)] == [
+        0, 0, 6, 6, 12, 12, 18, 18,
+    ]
 
 
 def test_scheduled_hour_treats_2400_as_midnight():

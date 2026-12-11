@@ -28,6 +28,7 @@ from pyspark.sql import functions as F
 sys.path.insert(0, os.path.dirname(os.getcwd()))
 
 from commons.batch import resolve_batch_id
+from commons.flights import SLOT_HOURS
 from commons.tables import overwrite, qualified, with_batch
 
 CATALOG = "delbo-paberolis-villanueva-de"
@@ -145,8 +146,8 @@ def conform_weather(weather: DataFrame) -> DataFrame:
 # MAGIC ## Vuelos
 # MAGIC
 # MAGIC La fecha sale de año, mes y día. La salida programada se rellena a cuatro dígitos y `2400`
-# MAGIC pasa a hora 0, minuto 0. `departure_local_time` queda como `yyyy-mm-ddTHH:00`, la misma
-# MAGIC forma que `weather_local_time`, para unir el vuelo con el clima de su hora de salida.
+# MAGIC pasa a hora 0, minuto 0. `departure_local_time` no es la hora exacta: es el inicio del
+# MAGIC bloque de 6 horas (00, 06, 12 o 18) que la contiene, la misma marca que guarda el clima.
 # MAGIC
 # MAGIC El código IATA se resuelve con un left join a aeropuertos. Si el origen o el destino no
 # MAGIC está en el catálogo, la columna tipada queda nula y la cruda conserva el valor. La clave
@@ -161,6 +162,7 @@ def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
     departure = F.lpad("SCHEDULED_DEPARTURE", 4, "0")
     hour = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 1, 2).cast("int"))
     minute = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 3, 2).cast("int"))
+    slot = hour - (hour % SLOT_HOURS)
     flight_date = F.to_date(F.concat_ws("-", "YEAR", F.lpad("MONTH", 2, "0"), F.lpad("DAY", 2, "0")))
 
     coded = flights.join(
@@ -192,7 +194,7 @@ def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
         F.concat(
             F.date_format(flight_date, "yyyy-MM-dd"),
             F.lit("T"),
-            F.lpad(hour.cast("string"), 2, "0"),
+            F.lpad(slot.cast("string"), 2, "0"),
             F.lit(":00"),
         ).alias("departure_local_time"),
         F.col("SCHEDULED_TIME").cast("int").alias("scheduled_time_minutes"),
