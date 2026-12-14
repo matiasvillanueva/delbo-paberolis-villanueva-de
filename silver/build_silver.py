@@ -15,23 +15,40 @@
 # MAGIC Los controles se registran en `quality_results` y no frenan el job. Los códigos de octubre
 # MAGIC no tienen aeropuerto en el catálogo: eso es un dato de la fuente, no un fallo de la carga.
 # MAGIC Si ese control cortara el pipeline, Gold no se podría construir.
+# MAGIC
+# MAGIC El clima llega como JSON en `bronze.weather_raw`. Acá se abre, se pasa a hora de reloj y se
+# MAGIC publica una fila por aeropuerto y hora. El vuelo de las 14:35 usa el clima de las 14:00.
 
 # COMMAND ----------
 
 import os
 import sys
 
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 # El notebook corre desde silver/. commons vive en la raíz del repo.
 sys.path.insert(0, os.path.dirname(os.getcwd()))
 
 from commons.batch import resolve_batch_id
-from commons.flights import SLOT_HOURS
 from commons.tables import overwrite, qualified, with_batch
 
 CATALOG = "delbo-paberolis-villanueva-de"
+
+HOURLY_VARIABLES = (
+    "temperature_2m",
+    "precipitation",
+    "snowfall",
+    "wind_speed_10m",
+    "wind_gusts_10m",
+    "cloud_cover",
+)
+HOURLY_FIELDS = ("time", *HOURLY_VARIABLES)
+RESPONSE_SCHEMA = (
+    "timezone STRING, utc_offset_seconds INT, hourly STRUCT<time: ARRAY<STRING>, "
+    + ", ".join(f"{name}: ARRAY<DOUBLE>" for name in HOURLY_VARIABLES)
+    + ">"
+)
 
 FLIGHT_KEY = (
     "flight_date",
@@ -84,7 +101,13 @@ def scheduled_minute(hhmm: str) -> int:
 # MAGIC En feriados, `is_federal` copia `global` de Nager.Date. Un feriado de algunos estados queda
 # MAGIC en falso y no entra al calendario ni a las predictoras.
 # MAGIC
-# MAGIC En clima, las seis mediciones cambian de nombre y `local_time` se parte en fecha y hora.
+# MAGIC En clima, Bronze dejó el JSON de la API. `_local_time` toma el timestamp sin zona, le resta
+# MAGIC `utc_offset_seconds` y lo convierte a la zona `timezone` de la respuesta: `timezone=auto` no
+# MAGIC aplica el horario de verano, y la salida programada sí es hora de reloj. Se publica cada
+# MAGIC hora. El 1 de noviembre la 01:00 ocurre dos veces; queda la primera según el `time` de la API,
+# MAGIC para que aeropuerto más hora local sea único.
+# MAGIC
+# MAGIC Después las seis mediciones cambian de nombre y `local_time` se parte en fecha y hora.
 # MAGIC `precipitation_mm` y `snowfall_cm` siguen siendo el acumulado de la hora previa, que es lo
 # MAGIC que devuelve Open-Meteo. Correrlas una hora sería otra decisión, y el enunciado pide tenerla
 # MAGIC presente al unir con la salida.
@@ -124,6 +147,43 @@ def conform_holidays(holidays: DataFrame) -> DataFrame:
     )
 
 
+def _local_time():
+    """Hora de reloj del aeropuerto (yyyy-mm-ddTHH:mm)."""
+    labelled = F.to_timestamp_ntz(F.col("hour.time"), F.lit("yyyy-MM-dd'T'HH:mm"))
+    utc = labelled - F.make_dt_interval(secs=F.col("utc_offset_seconds"))
+    local = F.convert_timezone(F.lit("UTC"), F.col("timezone"), utc)
+    return F.regexp_replace(F.substring(local.cast("string"), 1, 16), " ", "T")
+
+
+def hourly_rows(raw: DataFrame) -> DataFrame:
+    """Abre el JSON de cada aeropuerto en una fila por hora, con su hora de reloj local."""
+    response = raw.withColumn("response", F.from_json("response_json", RESPONSE_SCHEMA))
+    series = response.select(
+        "airport_code",
+        "response.timezone",
+        "response.utc_offset_seconds",
+        *[F.col(f"response.hourly.{name}").alias(name) for name in HOURLY_FIELDS],
+    )
+    hours = series.withColumn("hour", F.explode(F.arrays_zip(*HOURLY_FIELDS)))
+    return hours.select(
+        "airport_code",
+        _local_time().alias("local_time"),
+        "hour.*",
+        "timezone",
+        "utc_offset_seconds",
+    )
+
+
+def unique_local_hours(hours: DataFrame) -> DataFrame:
+    """Una fila por aeropuerto y hora de reloj. Si la hora se repite, queda la primera de la API."""
+    occurrence = Window.partitionBy("airport_code", "local_time").orderBy("time")
+    return (
+        hours.withColumn("_occurrence", F.row_number().over(occurrence))
+        .where(F.col("_occurrence") == 1)
+        .drop("_occurrence")
+    )
+
+
 def conform_weather(weather: DataFrame) -> DataFrame:
     """Una fila por aeropuerto y hora local. Las seis mediciones quedan en double."""
     return weather.select(
@@ -146,8 +206,9 @@ def conform_weather(weather: DataFrame) -> DataFrame:
 # MAGIC ## Vuelos
 # MAGIC
 # MAGIC La fecha sale de año, mes y día. La salida programada se rellena a cuatro dígitos y `2400`
-# MAGIC pasa a hora 0, minuto 0. `departure_local_time` no es la hora exacta: es el inicio del
-# MAGIC bloque de 6 horas (00, 06, 12 o 18) que la contiene, la misma marca que guarda el clima.
+# MAGIC pasa a hora 0, minuto 0. `departure_local_time` baja los minutos: el vuelo de las 14:35
+# MAGIC queda en las 14:00, la misma marca que guarda el clima. La precipitación de esa fila es la
+# MAGIC de la hora anterior, así que no se usa nada posterior a la salida.
 # MAGIC
 # MAGIC El código IATA se resuelve con un left join a aeropuertos. Si el origen o el destino no
 # MAGIC está en el catálogo, la columna tipada queda nula y la cruda conserva el valor. La clave
@@ -162,7 +223,6 @@ def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
     departure = F.lpad("SCHEDULED_DEPARTURE", 4, "0")
     hour = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 1, 2).cast("int"))
     minute = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 3, 2).cast("int"))
-    slot = hour - (hour % SLOT_HOURS)
     flight_date = F.to_date(F.concat_ws("-", "YEAR", F.lpad("MONTH", 2, "0"), F.lpad("DAY", 2, "0")))
 
     coded = flights.join(
@@ -194,7 +254,7 @@ def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
         F.concat(
             F.date_format(flight_date, "yyyy-MM-dd"),
             F.lit("T"),
-            F.lpad(slot.cast("string"), 2, "0"),
+            F.lpad(hour.cast("string"), 2, "0"),
             F.lit(":00"),
         ).alias("departure_local_time"),
         F.col("SCHEDULED_TIME").cast("int").alias("scheduled_time_minutes"),
@@ -287,7 +347,8 @@ def build_silver(spark: SparkSession, catalog: str, batch_id: str) -> None:
     airlines = conform_airlines(spark.table(qualified(catalog, "bronze", "airlines")))
     airports = conform_airports(spark.table(qualified(catalog, "bronze", "airports")))
     holidays = conform_holidays(spark.table(qualified(catalog, "bronze", "holidays")))
-    weather = conform_weather(spark.table(qualified(catalog, "bronze", "weather_hourly")))
+    hourly = unique_local_hours(hourly_rows(spark.table(qualified(catalog, "bronze", "weather_raw"))))
+    weather = conform_weather(hourly)
     _write(spark, catalog, batch_id, "airlines", airlines)
     _write(spark, catalog, batch_id, "airports", airports)
     _write(spark, catalog, batch_id, "holidays", holidays)

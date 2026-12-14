@@ -20,7 +20,7 @@ Fecha, aerolínea, número, origen y salida programada no alcanzan. En los datos
 
 En el archivo de Kaggle la salida puede venir como `2400`. Eso es medianoche, no las 24. El clima tiene horas de 0 a 23. Dejar el 24 haría que el vuelo busque una fila `T24:00` que Open-Meteo no devuelve, y quedaría sin clima por un formato. En el volume que está cargado el máximo es `2359` y el mínimo `0001`: el `2400` no apareció en esta extracción. La regla queda igual, para cuando el valor llegue. `scheduled_hour` y `scheduled_minute`, en Python puro, pasan `2400` a hora 0 y minuto 0. Están en `tests/test_gold_rules.py` porque la regla es chica y no necesita Spark. Dentro de `conform_flights` el `when` sobre `"2400"` hace lo mismo. `scheduled_departure_hour` guarda esa hora ya corregida, la de reloj, porque la pregunta de a qué hora sale el vuelo sigue siendo la hora programada.
 
-`departure_local_time` es otra cosa. El clima no se guardó cada hora: se guardó a las 00, 06, 12 y 18. Unir el vuelo de las 07 contra una fila de las 07 no encontraría nada, aunque el bloque de las 06 sí tenga medición. `departure_local_time` baja la hora al inicio de ese bloque, con la misma cuenta que `slot_hour`, y queda `yyyy-mm-ddTHH:00`, igual que `weather_local_time`. El vuelo de las 07 se une al clima de las 06. La hora exacta no se pierde: sigue en `scheduled_departure_hour`.
+`departure_local_time` baja los minutos. El vuelo de las 14:35 queda en `2015-07-14T14:00`, igual que `weather_local_time`. La precipitación de esa fila es el acumulado de la hora anterior, así que el cruce no usa nada posterior a la salida. La hora y el minuto programados siguen en `scheduled_departure_hour` y `scheduled_departure_minute`.
 
 ## Por qué los catálogos solo se renombran
 
@@ -28,7 +28,9 @@ En el archivo de Kaggle la salida puede venir como `2400`. Eso es medianoche, no
 
 ## Por qué la precipitación no se corre de hora
 
-Open-Meteo define `precipitation` y `snowfall` como lo acumulado en la hora anterior a la marca, no como lo que cae durante esa hora. Correrlas una hora haría que el número coincidiera mejor con "lo que pasó mientras el avión salía", pero sería otra definición, y el enunciado pide tener presente la de la API al unir con la salida. `conform_weather` cambia los nombres y parte `local_time` en fecha y hora. No desplaza nada. Las columnas se llaman `precipitation_mm` y `snowfall_cm` para que el significado no dependa de acordarse de la documentación de Open-Meteo. Queda una fila por aeropuerto y bloque de 6 horas.
+Bronze guarda el JSON tal como llegó. `hourly_rows` lo abre y `_local_time` pasa la etiqueta de la API a hora de reloj: `timezone=auto` usa un desfase fijo y no aplica el horario de verano, y la salida programada sí es hora de reloj. `unique_local_hours` deja una fila por aeropuerto y hora. El 8 de marzo, en los aeropuertos con horario de verano, ese día tiene 23 horas. El 1 de noviembre la 01:00 ocurre dos veces; queda la primera según el `time` de la API, para que la clave sea única.
+
+Open-Meteo define `precipitation` y `snowfall` como lo acumulado en la hora anterior a la marca, no como lo que cae durante esa hora. Correrlas una hora haría que el número coincidiera mejor con "lo que pasó mientras el avión salía", pero sería otra definición, y el enunciado pide tener presente la de la API al unir con la salida. `conform_weather` cambia los nombres y parte `local_time` en fecha y hora. No desplaza nada. Las columnas se llaman `precipitation_mm` y `snowfall_cm` para que el significado no dependa de acordarse de la documentación de Open-Meteo. Queda una fila por aeropuerto y hora de reloj. Para 50 aeropuertos y un año son cerca de 438.000 filas. Si cambia el corte, se rearma desde `weather_raw` sin volver a la API.
 
 ## Por qué el feriado federal es `global`
 
@@ -47,6 +49,6 @@ En la corrida `20261209T220000Z` los dos primeros controles dieron 0. El tercero
 - `airlines`: una fila por aerolínea.
 - `airports`: una fila por aeropuerto. Latitud y longitud en double.
 - `holidays`: una fila por feriado, con `is_federal`.
-- `weather_hourly`: una fila por aeropuerto y bloque de 6 horas. La precipitación es el acumulado de la hora previa a esa marca.
+- `weather_hourly`: una fila por aeropuerto y hora de reloj. La precipitación es el acumulado de la hora previa a esa marca.
 - `flights`: una fila por vuelo programado, incluidos cancelados, desviados y octubre.
 - `quality_results`: los tres controles de la corrida.

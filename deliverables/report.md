@@ -27,9 +27,7 @@ Copia fiel, para poder reprocesar si cambia una regla de limpieza. Los CSV se gu
 
 Cada corrida es un full load. El año está cerrado, así que un incremental con watermark no aporta y se descartó. El overwrite de Delta ocurre después de leer. Re-ejecutar no duplica filas. Si la carga falla, queda el snapshot anterior.
 
-La trazabilidad está en `ingestion_log` (de dónde, cuándo, qué lote, cuántas filas, si falló) y en `ingestion_rejects` (la línea de CSV mal formada o el error de la llamada). Hay una llamada por aeropuerto: la API devuelve la serie horaria del rango, y pedir cada hora multiplicaría el costo sin bajarlo. El peso de 50 aeropuertos y un año, con la cota de 2023, queda cerca de 780 de las 10.000 llamadas diarias. Se espera entre llamadas y se reintenta el HTTP 429.
-
-De esa serie no se guarda cada hora. Se conserva una medición cada 6 horas, en punto: 00, 06, 12 y 18, y solo si en ese bloque sale al menos un vuelo. El vuelo se une al inicio del bloque que contiene su salida: el de las 07 usa el clima de las 06. La hora exacta sigue en `scheduled_departure_hour`, como predictora. Se guarda la hora de reloj del aeropuerto, no la etiqueta de la API, porque `timezone=auto` no aplica el horario de verano. El JSON crudo queda en `weather_raw`.
+La trazabilidad está en `ingestion_log` (de dónde, cuándo, qué lote, cuántas filas, si falló) y en `ingestion_rejects` (la línea de CSV mal formada o el error de la llamada). Hay una llamada por aeropuerto: la API devuelve la serie horaria del rango, y pedir cada hora multiplicaría el costo sin bajarlo. El peso de 50 aeropuertos y un año, con la cota de 2023, queda cerca de 780 de las 10.000 llamadas diarias. Se espera entre llamadas y se reintenta el HTTP 429. Bronze guarda el JSON entero. Silver lo abre, lo pasa a hora de reloj y publica una fila por aeropuerto y hora. El vuelo de las 14:35 usa el clima de las 14:00. La precipitación de esa fila es el acumulado de la hora anterior, así que no se usa nada posterior a la salida. La hora y el minuto programados siguen en la tabla de vuelos. Se guarda la hora de reloj del aeropuerto, no la etiqueta de la API, porque `timezone=auto` no aplica el horario de verano.
 
 ## Silver
 
@@ -45,7 +43,7 @@ Una sola estrella. Una segunda estrella para la tabla de entrenamiento se descar
 
 `fact_flights` tiene el mismo grano que Silver: un vuelo programado, incluidos cancelados y desviados. Las medidas de puntualidad salen de la operación real. `is_arrival_delayed_15` queda nulo cuando el vuelo no llegó, así la tasa se calcula sobre los que llegaron sin sacar filas de la tabla.
 
-Las claves subrogadas salen de la clave de negocio, ordenada, así una corrida nueva deja las mismas claves. Si el aeropuerto no se resolvió o el origen no tiene clima, la clave es `-1`, la fila "Sin dato". Imputar un clima o un aeropuerto se descartó. En la corrida, `weather_sk = -1` son 1.497.265 vuelos, y siguen en el análisis.
+Las claves subrogadas salen de la clave de negocio, ordenada, así una corrida nueva deja las mismas claves. Si el aeropuerto no se resolvió o el origen no tiene clima, la clave es `-1`, la fila "Sin dato". Imputar un clima o un aeropuerto se descartó. Sin clima quedan octubre y los orígenes fuera de los 50. En la corrida que unía a la hora exacta, `weather_sk = -1` eran 1.497.265 vuelos. Hay que volver a publicar el número.
 
 El clima de la dimensión es una categoría, no el milímetro. Precipitación, escala horaria del Servicio Meteorológico de Estados Unidos: sin precipitación (`<= 0`), leve (`< 2,5 mm`), moderada (`< 7,6 mm`), intensa. Viento: calmo (`< 12 km/h`), brisa (`< 29 km/h`), fuerte. La dimensión tiene 13 filas: 12 combinaciones que aparecen, más la fila sin dato.
 
@@ -55,14 +53,14 @@ Las tres preguntas y su resultado están en `queries.md`. Usan solo la estrella.
 
 ## Gold de entrenamiento
 
-Población: vuelos completados, con clima en el origen. Cancelados y desviados no tienen etiqueta. Un origen sin clima no tiene predictoras de clima, y no se imputan.
+Población: vuelos completados, con clima en el origen. Cancelados y desviados no tienen etiqueta. Un origen sin clima no tiene predictoras de clima, y no se imputan. Las cifras de abajo, y las de las particiones, son de la corrida que unía el clima a la hora exacta. Hay que volver a publicarlas.
 
 | Paso | Filas | Motivo |
 |---|---|---|
 | Vuelos de Silver | 5.819.079 | Todos los vuelos conformados |
 | Excluidos cancelados | 89.884 | No tienen llegada |
 | Excluidos desviados | 15.187 | No llegan al destino programado |
-| Excluidos sin clima | 1.469.966 | Completados cuyo origen no está entre los 50, o cuyo código es numérico |
+| Excluidos sin clima | 1.469.966 | Completados cuyo origen no está entre los 50, o cuyo código es numérico. Cifra de la corrida a la hora exacta |
 | Población | 4.244.042 | Una fila por vuelo en `ml_flight_delay_training` |
 
 El momento de predicción es antes de la salida programada. Quedan afuera la operación real, la cancelación, el desvío y las causas de demora. La etiqueta `arrival_delayed_15` es la única columna que usa la demora de ese vuelo. El clima es reanálisis. Se declara el supuesto de pronóstico perfecto en el comentario de la tabla y en el diccionario.

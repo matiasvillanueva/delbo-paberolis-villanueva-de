@@ -18,7 +18,7 @@ Pipeline Medallion de vuelos domésticos de EE.UU. en 2015, sobre Azure Databric
 Los notebooks se ejecutan desde el Git folder del workspace, en este orden:
 
 1. `bronze/ingest_flights`: carga los tres CSV del volume en `airlines`, `airports` y `flights`.
-2. `bronze/ingest_weather`: pide a Open-Meteo el clima de los 50 orígenes con más vuelos.
+2. `bronze/ingest_weather`: pide a Open-Meteo el clima de los 50 orígenes con más vuelos y guarda el JSON entero. Silver publica una fila por hora de reloj.
 3. `bronze/ingest_holidays`: pide a Nager.Date los feriados de Estados Unidos.
 
 Los pasos 2 y 3 leen las tablas del paso 1 y no dependen entre sí. Cada corrida es un full load: reemplaza las tablas, así que re-ejecutar no duplica filas.

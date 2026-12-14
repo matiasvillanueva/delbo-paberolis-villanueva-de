@@ -202,8 +202,8 @@ def _dim_weather(weather: DataFrame) -> DataFrame:
 # MAGIC %md
 # MAGIC ## Hecho
 # MAGIC
-# MAGIC Cada vuelo se une con el clima del origen en `departure_local_time`, que es el inicio
-# MAGIC del bloque de 6 horas de la salida, y después con las
+# MAGIC Cada vuelo se une con el clima del origen en `departure_local_time`, la hora de salida
+# MAGIC en punto (14:35 usa las 14:00), y después con las
 # MAGIC cuatro dimensiones. Un join que no encuentra fila deja la clave en nulo; `coalesce` la
 # MAGIC pasa a `-1`. `flight_sk` numera por la clave natural.
 # MAGIC
@@ -293,7 +293,7 @@ FACT_COLUMNS = {
     "airline_sk": "Clave de dim_airline.",
     "origin_airport_sk": "Clave de dim_airport para el origen. -1 si el CSV no trae un código IATA resoluble.",
     "destination_airport_sk": "Clave de dim_airport para el destino. -1 si el CSV no trae un código IATA resoluble.",
-    "weather_sk": "Clave de dim_weather, el clima en el origen en el bloque de 6 horas de la salida. -1 si ese origen no tiene clima.",
+    "weather_sk": "Clave de dim_weather, el clima en el origen en la hora de salida en punto. -1 si ese origen no tiene clima.",
     "departure_delay_minutes": "Demora de salida en minutos. Negativa si salió antes. Nula si el vuelo no salió.",
     "arrival_delay_minutes": "Demora de llegada en minutos. Nula si el vuelo se canceló o se desvió.",
     "scheduled_time_minutes": "Duración programada, en minutos. Se conoce antes de salir.",
@@ -334,7 +334,7 @@ _AIRPORT_COLUMNS = {
     "longitude": "Longitud. Nula si la fuente no la trae.",
 }
 _WEATHER_COMMENT = (
-    "Condición de precipitación y de viento en el bloque de 6 horas de la salida (00, 06, 12 o 18). "
+    "Condición de precipitación y de viento en la hora de salida en punto (14:35 usa las 14:00). "
     "La precipitación es el acumulado de la hora previa a esa marca. "
     "La fila -1 (sin dato) son los vuelos cuyo origen no tiene clima: no está entre los 50 "
     "de más vuelos, o el código es numérico."

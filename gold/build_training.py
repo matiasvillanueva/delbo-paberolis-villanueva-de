@@ -197,7 +197,7 @@ COLUMNS = {
     "scheduled_time_minutes": "Predictora de programación. Duración programada, en minutos. Se conoce antes de salir.",
     "distance_miles": "Predictora de programación. Distancia, en millas. Se conoce antes de salir.",
     "is_federal_holiday": "Predictora de calendario. El día es feriado nacional. Se conoce antes de salir.",
-    "temperature_c": "Predictora de clima en el origen, en el bloque de 6 horas de la salida (00, 06, 12 o 18). Grados Celsius. Reanálisis ERA5.",
+    "temperature_c": "Predictora de clima en el origen, en la hora de salida en punto (14:35 usa las 14:00). Grados Celsius. Reanálisis ERA5.",
     "precipitation_mm": "Predictora de clima. Acumulado de la hora previa a esa marca, en milímetros.",
     "snowfall_cm": "Predictora de clima. Acumulado de la hora previa a esa marca, en centímetros.",
     "wind_speed_kmh": "Predictora de clima. Viento a 10 metros en esa marca, en km/h.",

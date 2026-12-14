@@ -1,6 +1,6 @@
 # Consultas de puntualidad
 
-Las tres usan solo `fact_flights` y sus dimensiones, en el catálogo `delbo-paberolis-villanueva-de`. Se ejecutaron contra el SQL warehouse el 11 de diciembre de 2026, con el clima unido a la hora exacta de salida. La regla vigente guarda el clima cada 6 horas; estas cifras corresponden a la corrida anterior y hay que volver a publicarlas después de correr clima, Silver y Gold. La tasa de la pregunta 1 está redondeada a 4 decimales y los promedios de demora a 2, para leer el resultado. El SQL de abajo es el que queda en `gold/queries.sql`, sin redondeo.
+Las tres usan solo `fact_flights` y sus dimensiones, en el catálogo `delbo-paberolis-villanueva-de`. Se ejecutaron contra el SQL warehouse el 11 de diciembre de 2026, con el clima unido a la hora exacta de salida. La regla vigente une el vuelo con el clima de su hora de salida redondeada hacia abajo, para los 50 orígenes; estas cifras corresponden a la corrida anterior y hay que volver a publicarlas después de correr clima, Silver y Gold. La tasa de la pregunta 1 está redondeada a 4 decimales y los promedios de demora a 2, para leer el resultado. El SQL de abajo es el que queda en `gold/queries.sql`, sin redondeo.
 
 ```sql
 -- Tres preguntas de puntualidad. Usan solo fact_flights y sus dimensiones.

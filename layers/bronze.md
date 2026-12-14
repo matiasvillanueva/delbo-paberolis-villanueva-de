@@ -19,12 +19,12 @@ flowchart LR
   nb3[ingest_holidays]
   meteo[Open-Meteo]
   nager[Nager.Date]
-  hourly[weather_hourly]
+  raw[weather_raw]
   hol[holidays]
   csvVol --> nb1 --> flights
   flights --> nb2
   flights --> nb3
-  meteo --> nb2 --> hourly
+  meteo --> nb2 --> raw
   nager --> nb3 --> hol
 ```
 
@@ -52,21 +52,17 @@ Defaults: `catalog` = `delbo-paberolis-villanueva-de`, `volume_path` = `/Volumes
 
 ## Por qué el clima no se pide por vuelo ni por hora
 
-Notebook `bronze/ingest_weather.py`. `load_weather` corre después de los CSV y reemplaza `weather_raw` y `weather_hourly`.
+Notebook `bronze/ingest_weather.py`. `load_weather` corre después de los CSV y reemplaza `weather_raw`. No escribe `weather_hourly`: abrir el JSON y publicar una fila por hora de reloj es una regla de Silver. Si mañana cambia, se rearma desde el JSON sin volver a la API.
 
-El enunciado recorta a 50 orígenes para no gastar la cuota de Open-Meteo. Pedir los 322 aeropuertos, o cualquier aeropuerto que no es origen, pagaría llamadas que ninguna pregunta usa. `top_origins` agrupa `flights` por `ORIGIN_AIRPORT`. `coordinates_by_code` descarta latitud o longitud vacía, porque la API no tiene a dónde ir sin una coordenada. Un id numérico de octubre y ECP, PBG y UST caen por ese filtro y no ocupan un lugar del ranking. `select_top_origins` ordena por cantidad de vuelos y, en empate, por código: sin el desempate, dos corridas podrían elegir aeropuertos distintos. El default de `top_n` es 50. La función no usa Spark y está en `tests/test_airports.py`.
+El enunciado recorta a 50 orígenes para no gastar la cuota de Open-Meteo. `top_origins` agrupa `flights` por `ORIGIN_AIRPORT`. `coordinates_by_code` descarta latitud o longitud vacía, porque la API no tiene a dónde ir sin una coordenada. Un id numérico de octubre y ECP, PBG y UST caen por ese filtro y no ocupan un lugar del ranking. `select_top_origins` ordena por cantidad de vuelos y, en empate, por código: sin el desempate, dos corridas podrían elegir aeropuertos distintos. El default de `top_n` es 50. La función no usa Spark y está en `tests/test_airports.py`.
 
 La API de archivo devuelve, en una respuesta, la serie horaria del rango. Una llamada por vuelo o por hora pediría lo mismo muchas veces y se comería la cuota. `archive_url` arma `https://archive-api.open-meteo.com/v1/archive` con `timezone=auto` y las variables `temperature_2m`, `precipitation`, `snowfall`, `wind_speed_10m`, `wind_gusts_10m`, `cloud_cover`. Hay una llamada por aeropuerto.
 
-`call_weight` usa la cota publicada por Open-Meteo en 2023, días / 14 por variables / 10, con piso 1. La fórmula pudo cambiar, así que se usa como techo, no como factura. Seis variables y un año pesan cerca de 15,7; 50 aeropuertos, cerca de 790 de las 10.000 diarias. `seconds_between_calls` espera `60 * peso / 600` segundos, unos 1,6 s, para no pasar las 600 por minuto. `fetch_weather` imprime ese costo antes de llamar, para poder abortar si el número no cierra. `fetch` (`commons/http.py`) reintenta hasta 4 veces ante HTTP 429, errores 5xx y fallas de red, con esperas de 15, 30 y 60 s. Otro 4xx no se reintenta: el pedido está mal y repetirlo solo gasta cuota.
+`call_weight` usa la cota publicada por Open-Meteo en 2023, días / 14 por variables / 10, con piso 1. La fórmula pudo cambiar, así que se usa como techo, no como factura. Seis variables y un año pesan cerca de 15,7; 50 aeropuertos, cerca de 790 de las 10.000 diarias. Guardar la serie entera no cambia el peso: la API cobra el rango y las variables, y devuelve las 24 horas. `require_daily_budget` corta antes de la primera llamada si el plan pasa las 10.000. `seconds_between_calls` espera `60 * peso / 600` segundos, unos 1,6 s, para no pasar las 600 por minuto. `seconds_until_hour_allows` suma el peso de la hora en curso y, si la llamada que sigue no entra, devuelve cuántos segundos hay que dormir. Con 50 aeropuertos no hace falta. `fetch_weather` imprime ese costo antes de llamar. `fetch` (`commons/http.py`) reintenta hasta 4 veces ante HTTP 429, errores 5xx y fallas de red, con esperas de 15, 30 y 60 s. Otro 4xx no se reintenta: el pedido está mal y repetirlo solo gasta cuota.
 
-`timezone=auto` etiqueta toda la serie con un offset fijo y no aplica el horario de verano. `SCHEDULED_DEPARTURE` sí es la hora de reloj del aeropuerto. Si se guardara la etiqueta de la API, en verano la salida de las 8 no coincidiría con la fila de las 8. `_local_time` toma el timestamp sin zona, le resta `utc_offset_seconds` y lo pasa a la zona `timezone` de la respuesta. Se usa timestamp sin zona para no depender de la zona de la sesión de Spark. `hourly_rows` abre el JSON y aplica esa conversión. `_request_range` pide un día antes y un día después del rango de salidas de ese aeropuerto: sin ese margen, la primera hora de reloj del verano queda etiquetada en el día anterior y no viene en la respuesta.
+`timezone=auto` etiqueta toda la serie con un offset fijo y no aplica el horario de verano. `SCHEDULED_DEPARTURE` sí es la hora de reloj del aeropuerto. `_request_range` pide un día antes y un día después del rango de salidas de ese aeropuerto: sin ese margen, la primera hora de reloj del verano queda etiquetada en el día anterior y no viene en la respuesta. La conversión a hora de reloj no se hace acá. El JSON se guarda como llegó, para que Silver pueda cambiar el corte sin otra llamada.
 
-De esa serie no se guarda el año completo ni cada hora. Guardar las 8760 horas de cada aeropuerto inflaría la tabla con horas en las que no sale ningún vuelo, y unir cada vuelo con su minuto exacto tampoco era el corte que queríamos usar. `departure_hours` se queda con las 00, 06, 12 y 18, y solo si en ese bloque hay al menos una salida. `departure_slot` (`commons/flights.py`) baja la salida al inicio del bloque: 07 queda en 06. `slot_hour` es la misma cuenta en Python, para el test. La fecha la arma `flight_date`, la misma que usan los feriados, para que las dos fuentes hablen de los mismos días. El JSON crudo queda en `weather_raw`: si hay que cambiar el corte de 6 horas, se rearma `weather_hourly` sin volver a la API.
-
-El 1 de noviembre de 2015 la 01:00 local ocurre dos veces, porque termina el horario de verano. Esa hora no es una de las cuatro marcas, así que no entra. Si alguna de las marcas apareciera dos veces, `departure_hours` se queda con la primera según el `time` de la API, para que aeropuerto más hora local sea único.
-
-`weather_hourly` queda con `local_time` (hora de reloj del bloque), `time` (etiqueta de la API) y las seis variables tal como llegan. Cada corrida vuelve a pedir los 50, porque un full load que reutilizara el clima viejo no se podría comparar con una corrida hecha con otra regla.
+Cada corrida vuelve a pedir los 50, porque un full load que reutilizara el clima viejo no se podría comparar con una corrida hecha con otra regla.
 
 ## Por qué los feriados se filtran por los vuelos
 
@@ -79,8 +75,7 @@ Notebook `bronze/ingest_holidays.py`. Es la fuente opcional F3. Sirve para marca
 Todo en `{catalog}.bronze`. Los CSV agregan `_source_file`, `_batch_id` y `_ingested_at`. Las tablas de API llevan `_source_url` en lugar de `_source_file`, porque no salieron de un archivo del volume.
 
 - `airlines`, `airports`, `flights`: overwrite completo del archivo.
-- `weather_raw`: una fila por aeropuerto pedido, con la URL y el JSON crudo.
-- `weather_hourly`: una fila por aeropuerto de origen y bloque de 6 horas (00, 06, 12 o 18) con al menos una salida.
+- `weather_raw`: una fila por aeropuerto pedido, con la URL y el JSON crudo. La serie horaria queda entera.
 - `holidays`: una fila por feriado cuya fecha aparece en `flights`.
 - `ingestion_log`: append. Tabla destino, origen, tiempos, lote, filas escritas, filas rechazadas y si falló.
 - `ingestion_rejects`: reemplazo por tabla destino. Líneas de CSV mal formadas, o el error si la carga falló.
@@ -89,6 +84,6 @@ Si falta un archivo o una llamada falla después de los reintentos, el notebook 
 
 ## Pruebas
 
-El enunciado pide pruebas de la transformación y deja el alcance al grupo. El ranking de los 50 orígenes es la regla que decide a quién se le gasta la cuota, y no necesita Spark. Está en `select_top_origins`, `tests/test_airports.py`, y se corre con `pytest`.
+El enunciado pide pruebas de la transformación y deja el alcance al grupo. El ranking de los 50 orígenes es la regla que decide a quién se le gasta la cuota, y no necesita Spark. Está en `select_top_origins`, `tests/test_airports.py`, y se corre con `pytest`. Ahí también están el corte del presupuesto diario y la espera de la hora.
 
 Silver y Gold están en `layers/silver.md` y `layers/gold.md`. Gold lee Silver, no Bronze, para no volver a interpretar el CSV cada vez que se arma una pregunta.

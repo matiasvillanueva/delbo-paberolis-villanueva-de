@@ -2,22 +2,16 @@
 # MAGIC %md
 # MAGIC # Bronze: clima horario de Open-Meteo
 # MAGIC
-# MAGIC Corre después de `ingest_flights`. Elige los `top_n` aeropuertos de origen con más vuelos
-# MAGIC que tienen coordenada y hace **una llamada por aeropuerto**, con el rango de fechas en que
-# MAGIC tiene salidas. La API devuelve la serie horaria completa. De esa serie se conserva
-# MAGIC una medición cada 6 horas, en punto: 00, 06, 12 y 18. No se pide ni se guarda el clima
-# MAGIC por vuelo ni por cada hora.
+# MAGIC Corre después de `ingest_flights`. Pide clima para los `top_n` aeropuertos de origen con
+# MAGIC más vuelos que tienen coordenada, **una llamada por aeropuerto**. La API devuelve la serie
+# MAGIC horaria completa y esta capa la guarda entera. No abre el JSON, no pasa a hora de reloj y
+# MAGIC no publica una fila por hora: eso es Silver.
 # MAGIC
-# MAGIC Cada corrida vuelve a pedir todo y reemplaza dos tablas:
+# MAGIC Cada corrida vuelve a pedir todo y reemplaza `weather_raw`: una fila por aeropuerto, con la
+# MAGIC URL y el JSON crudo. Sirve para rearmar el clima de Silver sin volver a la API.
 # MAGIC
-# MAGIC - `weather_raw`: el JSON crudo de cada aeropuerto y la URL pedida. Sirve para rearmar
-# MAGIC   `weather_hourly` sin volver a la API.
-# MAGIC - `weather_hourly`: una fila por aeropuerto y bloque de 6 horas en el que sale al menos
-# MAGIC   un vuelo. El vuelo de las 07 usa el clima de las 06.
-# MAGIC
-# MAGIC Un id numérico de octubre no tiene coordenada y no ocupa un lugar del ranking. Un
-# MAGIC aeropuerto que no es origen tampoco se consulta. ECP, PBG y UST no tienen coordenada en
-# MAGIC `airports.csv` y quedan afuera por la misma razón.
+# MAGIC Un id numérico de octubre no tiene coordenada y no ocupa un lugar del ranking. ECP, PBG y
+# MAGIC UST no tienen coordenada en `airports.csv` y quedan afuera por la misma razón.
 
 # COMMAND ----------
 
@@ -29,7 +23,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from urllib.parse import urlencode
 
-from pyspark.sql import DataFrame, Window
+from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
 # El notebook corre desde bronze/. commons vive en la raíz del repo.
@@ -37,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.getcwd()))
 
 from commons.audit import audited_load, batch_log
 from commons.batch import resolve_batch_id
-from commons.flights import departure_slot, flight_date, flights_in_range
+from commons.flights import flight_date, flights_in_range
 from commons.http import fetch
 from commons.tables import overwrite, qualified, with_batch
 
@@ -50,16 +44,13 @@ HOURLY_VARIABLES = (
     "wind_gusts_10m",
     "cloud_cover",
 )
-# Límite del plan gratuito. Se mide en llamadas ponderadas por peso, no en requests.
+# Límites del plan gratuito. Se miden en peso, no en cantidad de requests.
 OPEN_METEO_CALLS_PER_MINUTE = 600
+OPEN_METEO_CALLS_PER_HOUR = 5000
+OPEN_METEO_CALLS_PER_DAY = 10000
+HOUR_WINDOW_SECONDS = 3600
 
 RAW_SCHEMA = "airport_code STRING, _source_url STRING, response_json STRING"
-HOURLY_FIELDS = ("time", *HOURLY_VARIABLES)
-RESPONSE_SCHEMA = (
-    "timezone STRING, utc_offset_seconds INT, hourly STRUCT<time: ARRAY<STRING>, "
-    + ", ".join(f"{name}: ARRAY<DOUBLE>" for name in HOURLY_VARIABLES)
-    + ">"
-)
 
 # COMMAND ----------
 
@@ -69,7 +60,7 @@ RESPONSE_SCHEMA = (
 # MAGIC El enunciado recorta a los 50 orígenes con más vuelos, para no gastar la cuota. Entran
 # MAGIC solo los que existen en `airports` y tienen latitud y longitud. Un origen sin coordenada
 # MAGIC no ocupa lugar en el ranking. Los empates se resuelven por código, para que dos corridas
-# MAGIC elijan los mismos aeropuertos.
+# MAGIC elijan los mismos aeropuertos. ECP, PBG y UST quedan afuera.
 # MAGIC
 # MAGIC Esta elección no usa Spark: el test de `tests/test_airports.py` la corre en la máquina local.
 
@@ -156,8 +147,13 @@ def top_origins(spark, catalog: str, flights: DataFrame, top_n: int) -> list[Wea
 # MAGIC
 # MAGIC El peso es la cota de Open-Meteo de 2023: días / 14 por variables / 10, con un piso de 1.
 # MAGIC Seis variables y un año pesan cerca de 15,7; 50 aeropuertos, cerca de 790 de las 10.000
-# MAGIC diarias. La espera entre llamadas es `60 * peso / 600` segundos, unos 1,6 s, para no pasar
-# MAGIC las 600 por minuto. Antes de llamar, el notebook imprime ese costo.
+# MAGIC diarias. La respuesta se guarda entera: quedarse con cuatro marcas por día no bajaría el
+# MAGIC peso, porque la API cobra el rango y las variables.
+# MAGIC
+# MAGIC La espera entre llamadas es `60 * peso / 600` segundos, unos 1,6 s, para no pasar las 600
+# MAGIC por minuto. Si la hora en curso más la llamada que sigue pasarían las 5.000, el notebook
+# MAGIC espera a que esa ventana se libere. Si el plan entero pasa las 10.000 diarias, no llama.
+# MAGIC Con 50 aeropuertos no se llega a ninguno de esos topes. Antes de llamar, imprime el peso.
 # MAGIC
 # MAGIC `timezone=auto` etiqueta toda la serie con un offset fijo y no aplica el horario de verano.
 # MAGIC `SCHEDULED_DEPARTURE` sí es hora de reloj. Por eso se pide un día de margen a cada lado del
@@ -195,6 +191,43 @@ def seconds_between_calls(weight: float) -> float:
     return 60 * weight / OPEN_METEO_CALLS_PER_MINUTE
 
 
+def require_daily_budget(total_weight: float, daily_limit: float = OPEN_METEO_CALLS_PER_DAY) -> None:
+    """Corta antes de llamar si el plan de esta corrida no entra en el día."""
+    if total_weight > daily_limit:
+        raise RuntimeError(
+            f"La corrida pesa {total_weight:.0f} y el límite diario es {daily_limit:.0f}. "
+            "Achicá el rango de fechas: cada corrida vuelve a pedir todo el rango."
+        )
+
+
+def seconds_until_hour_allows(
+    spent: list[tuple[float, float]],
+    now: float,
+    weight: float,
+    *,
+    limit: float = OPEN_METEO_CALLS_PER_HOUR,
+    window: float = HOUR_WINDOW_SECONDS,
+) -> float:
+    """Segundos a esperar para que `weight` entre en la ventana de una hora.
+
+    `spent` son pares (instante, peso) de las llamadas ya hechas. Una llamada más pesada
+    que el límite no se puede acomodar esperando.
+    """
+    if weight > limit:
+        raise ValueError(f"Una llamada pesa {weight:.1f} y el límite por hora es {limit:.0f}")
+    in_window = sorted((timestamp, call_weight) for timestamp, call_weight in spent if now - window < timestamp <= now)
+    used = sum(call_weight for _, call_weight in in_window)
+    if used + weight <= limit:
+        return 0.0
+    excess = used + weight - limit
+    dropped = 0.0
+    for timestamp, call_weight in in_window:
+        dropped += call_weight
+        if dropped + 1e-9 >= excess:
+            return max(0.0, timestamp + window - now)
+    return 0.0
+
+
 def _request_range(target: WeatherTarget) -> tuple[str, str]:
     """Fechas a pedir: el rango de salidas del aeropuerto con un día de margen a cada lado."""
     margin = timedelta(days=1)
@@ -204,101 +237,47 @@ def _request_range(target: WeatherTarget) -> tuple[str, str]:
 
 
 def fetch_weather(targets: list[WeatherTarget]) -> list[tuple[str, str, str]]:
-    """Una llamada por aeropuerto. Devuelve (código, URL, JSON crudo)."""
+    """Una llamada por aeropuerto. Devuelve (código, URL, JSON crudo).
+
+    No arranca si el peso total pasa el límite diario. Entre llamadas respeta el límite
+    por minuto y, si la hora en curso no da, espera a que se libere.
+    """
     ranges = [_request_range(target) for target in targets]
     weights = [call_weight(start, end) for start, end in ranges]
+    total = sum(weights)
+    require_daily_budget(total)
     print(
         f"{len(targets)} llamadas a Open-Meteo. "
-        f"Peso estimado: {sum(weights):.0f} llamadas del plan gratuito."
+        f"Peso estimado: {total:.0f} de {OPEN_METEO_CALLS_PER_DAY:.0f} diarias "
+        f"y {OPEN_METEO_CALLS_PER_HOUR:.0f} por hora."
     )
     responses = []
-    for position, (target, (start, end), weight) in enumerate(
-        zip(targets, ranges, weights), start=1
-    ):
+    spent: list[tuple[float, float]] = []
+    for position, (target, (start, end), weight) in enumerate(zip(targets, ranges, weights), start=1):
+        pause = seconds_until_hour_allows(spent, time.monotonic(), weight)
+        if pause >= 1:
+            print(f"Pausa de {pause:.0f} s para no pasar las {OPEN_METEO_CALLS_PER_HOUR:.0f} de peso por hora.")
+            time.sleep(pause)
         url = archive_url(target.latitude, target.longitude, start, end)
+        spent.append((time.monotonic(), weight))
         responses.append((target.code, url, fetch(url)))
         print(f"{position}/{len(targets)} {target.code}")
         time.sleep(seconds_between_calls(weight))
     return responses
 
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## De la etiqueta de la API a la hora de reloj
-# MAGIC
-# MAGIC `_local_time` toma el timestamp sin zona, le resta `utc_offset_seconds` y lo convierte a
-# MAGIC la zona `timezone` de la respuesta. El resultado es `yyyy-mm-ddTHH:mm`, comparable con la
-# MAGIC salida programada. Se usa timestamp sin zona para no depender de la zona de la sesión.
-# MAGIC
-# MAGIC `departure_hours` deja las 00, 06, 12 y 18 en las que el bloque tiene al menos una
-# MAGIC salida. La salida se baja a ese bloque con `departure_slot`. Si la misma hora local
-# MAGIC aparece dos veces, se conserva la primera según el `time` de la API.
-
-# COMMAND ----------
-
-def _local_time():
-    """Hora de reloj del aeropuerto (yyyy-mm-ddTHH:mm)."""
-    labelled = F.to_timestamp_ntz(F.col("hour.time"), F.lit("yyyy-MM-dd'T'HH:mm"))
-    utc = labelled - F.make_dt_interval(secs=F.col("utc_offset_seconds"))
-    local = F.convert_timezone(F.lit("UTC"), F.col("timezone"), utc)
-    return F.regexp_replace(F.substring(local.cast("string"), 1, 16), " ", "T")
-
-
-def hourly_rows(raw: DataFrame) -> DataFrame:
-    """Abre el JSON de cada aeropuerto en una fila por hora, con su hora de reloj local."""
-    response = raw.withColumn("response", F.from_json("response_json", RESPONSE_SCHEMA))
-    series = response.select(
-        "airport_code",
-        "_source_url",
-        "response.timezone",
-        "response.utc_offset_seconds",
-        *[F.col(f"response.hourly.{name}").alias(name) for name in HOURLY_FIELDS],
-    )
-    hours = series.withColumn("hour", F.explode(F.arrays_zip(*HOURLY_FIELDS)))
-    return hours.select(
-        "airport_code",
-        _local_time().alias("local_time"),
-        "hour.*",
-        "timezone",
-        "utc_offset_seconds",
-        "_source_url",
-    )
-
-
-def departure_hours(hours: DataFrame, flights: DataFrame) -> DataFrame:
-    """Deja el clima de las 00, 06, 12 y 18 si en ese bloque sale al menos un vuelo."""
-    clock_hour = F.substring("local_time", 12, 2).cast("int")
-    marks = hours.where(clock_hour.isin(0, 6, 12, 18))
-    departures = flights.select(
-        F.col("ORIGIN_AIRPORT").alias("airport_code"), departure_slot().alias("local_time")
-    ).distinct()
-    occurrence = Window.partitionBy("airport_code", "local_time").orderBy("time")
-    return (
-        marks.join(departures, ["airport_code", "local_time"], "left_semi")
-        .withColumn("_occurrence", F.row_number().over(occurrence))
-        .where(F.col("_occurrence") == 1)
-        .drop("_occurrence")
-    )
-
 
 def load_weather(
     spark, catalog: str, batch_id: str, start_date: str, end_date: str, top_n: int
 ) -> None:
-    """Pide el clima de los `top_n` orígenes y reemplaza weather_raw y weather_hourly."""
-    raw_name = qualified(catalog, "bronze", "weather_raw")
-
+    """Pide el clima de los `top_n` orígenes y reemplaza weather_raw con el JSON crudo."""
     with audited_load(spark, catalog, batch_id, "weather_raw", OPEN_METEO_ARCHIVE_URL) as load:
         flights = flights_in_range(
             spark.table(qualified(catalog, "bronze", "flights")), start_date, end_date
         )
         targets = top_origins(spark, catalog, flights, top_n)
         responses = spark.createDataFrame(fetch_weather(targets), RAW_SCHEMA)
-        load.rows_written = overwrite(with_batch(responses, batch_id), raw_name)
-
-    with audited_load(spark, catalog, batch_id, "weather_hourly", raw_name) as load:
-        hourly = departure_hours(hourly_rows(spark.table(raw_name)), flights)
         load.rows_written = overwrite(
-            with_batch(hourly, batch_id), qualified(catalog, "bronze", "weather_hourly")
+            with_batch(responses, batch_id), qualified(catalog, "bronze", "weather_raw")
         )
 
 # COMMAND ----------
@@ -307,7 +286,8 @@ def load_weather(
 # MAGIC ## Corrida
 # MAGIC
 # MAGIC Defaults: catálogo `delbo-paberolis-villanueva-de`, rango `2015-01-01` a `2015-12-31`,
-# MAGIC `top_n` 50. Cada corrida vuelve a pedir los 50 y reemplaza las dos tablas.
+# MAGIC `top_n` 50. Cada corrida vuelve a pedir los 50 y reemplaza `weather_raw`. El JSON queda
+# MAGIC entero: Silver arma una fila por hora de reloj.
 
 # COMMAND ----------
 

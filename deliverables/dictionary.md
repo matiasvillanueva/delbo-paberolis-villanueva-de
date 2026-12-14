@@ -15,7 +15,7 @@ Un vuelo programado de 2015, incluidos cancelados y desviados. 5.819.079 filas.
 | airline_sk | int | Clave de `dim_airline`. | Gold | Al construir la estrella. La aerolínea se conoce antes de salir. |
 | origin_airport_sk | int | Clave de `dim_airport` para el origen. `-1` si el CSV no trae un IATA resoluble. | Gold | Al construir la estrella. El origen se conoce antes de salir. |
 | destination_airport_sk | int | Clave de `dim_airport` para el destino. `-1` si el CSV no trae un IATA resoluble. | Gold | Al construir la estrella. El destino se conoce antes de salir. |
-| weather_sk | int | Clave de `dim_weather`, el clima en el origen en el bloque de 6 horas que contiene la salida. `-1` si ese origen no tiene clima. | Gold, desde Open-Meteo vía Silver | La categoría se arma en Gold. El clima de reanálisis no es un pronóstico: se usa como si el pronóstico de ese bloque fuera perfecto. |
+| weather_sk | int | Clave de `dim_weather`, el clima en el origen en la hora de salida en punto (14:35 usa las 14:00). `-1` si ese origen no tiene clima. | Gold, desde Open-Meteo vía Silver | La categoría se arma en Gold. El clima de reanálisis no es un pronóstico: se usa como si el pronóstico de esa hora fuera perfecto. |
 | departure_delay_minutes | int | Demora de salida en minutos. Negativa si salió antes. Nula si el vuelo no salió. | `flights.csv`, columna `DEPARTURE_DELAY` | Después de la salida. No es predictora. |
 | arrival_delay_minutes | int | Demora de llegada en minutos. Nula si el vuelo se canceló o se desvió. | `flights.csv`, columna `ARRIVAL_DELAY` | Al llegar. No es predictora. |
 | scheduled_time_minutes | int | Duración programada, en minutos. | `flights.csv`, columna `SCHEDULED_TIME` | Antes de salir. |
@@ -71,12 +71,12 @@ Condición de precipitación y de viento en la hora de salida. 12 combinaciones 
 | Columna | Tipo | Descripción | Origen | Momento de disponibilidad |
 |---|---|---|---|---|
 | weather_sk | int | Clave subrogada. `-1` es el miembro sin dato. | Gold | Al construir la estrella. |
-| precipitation_category | string | `sin_precipitacion` (`<= 0`), `leve` (`< 2,5 mm`), `moderada` (`< 7,6 mm`) o `intensa`. En la fila `-1`, `sin_dato`. | Open-Meteo ERA5, variable `precipitation`, categorizada en Gold | Reanálisis de las 00, 06, 12 o 18 que contienen la salida. Se asume un pronóstico perfecto. |
-| wind_category | string | `calmo` (`< 12 km/h`), `brisa` (`< 29 km/h`) o `fuerte`. En la fila `-1`, `sin_dato`. | Open-Meteo ERA5, variable `wind_speed_10m`, categorizada en Gold | Reanálisis de las 00, 06, 12 o 18 que contienen la salida. Se asume un pronóstico perfecto. |
+| precipitation_category | string | `sin_precipitacion` (`<= 0`), `leve` (`< 2,5 mm`), `moderada` (`< 7,6 mm`) o `intensa`. En la fila `-1`, `sin_dato`. | Open-Meteo ERA5, variable `precipitation`, categorizada en Gold | Reanálisis de la hora de salida en punto. Se asume un pronóstico perfecto. |
+| wind_category | string | `calmo` (`< 12 km/h`), `brisa` (`< 29 km/h`) o `fuerte`. En la fila `-1`, `sin_dato`. | Open-Meteo ERA5, variable `wind_speed_10m`, categorizada en Gold | Reanálisis de la hora de salida en punto. Se asume un pronóstico perfecto. |
 
 ## ml_flight_delay_training
 
-Una fila por vuelo completado con clima en el origen. 4.244.042 filas. Sirve para predecir si la llegada se demora 15 minutos o más. El clima es de reanálisis, no un pronóstico.
+Una fila por vuelo completado con clima en el origen. 4.244.042 filas en una corrida anterior: hay que volver a publicar el número. El clima es el de la hora de salida en punto. Sirve para predecir si la llegada se demora 15 minutos o más. El clima es de reanálisis, no un pronóstico.
 
 | Columna | Tipo | Descripción | Origen | Momento de disponibilidad |
 |---|---|---|---|---|
@@ -91,12 +91,12 @@ Una fila por vuelo completado con clima en el origen. 4.244.042 filas. Sirve par
 | scheduled_time_minutes | int | Predictora de programación. Duración programada, en minutos. | `flights.csv`, `SCHEDULED_TIME` | Antes de salir. |
 | distance_miles | int | Predictora de programación. Distancia, en millas. | `flights.csv`, `DISTANCE` | Antes de salir. |
 | is_federal_holiday | boolean | Predictora de calendario. El día es feriado nacional. | Nager.Date, `global` | Antes de salir. |
-| temperature_c | double | Predictora de clima en el origen, en el bloque de 6 horas de la salida. Grados Celsius. | Open-Meteo ERA5, `temperature_2m` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
-| precipitation_mm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en milímetros. | Open-Meteo ERA5, `precipitation` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
-| snowfall_cm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en centímetros. | Open-Meteo ERA5, `snowfall` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
-| wind_speed_kmh | double | Predictora de clima. Viento a 10 metros en esa marca, en km/h. | Open-Meteo ERA5, `wind_speed_10m` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
-| wind_gusts_kmh | double | Predictora de clima. Ráfagas a 10 metros en esa marca, en km/h. | Open-Meteo ERA5, `wind_gusts_10m` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
-| cloud_cover_pct | double | Predictora de clima. Nubosidad en esa marca, en porcentaje. | Open-Meteo ERA5, `cloud_cover` | Reanálisis de las 00, 06, 12 o 18. Pronóstico supuesto perfecto. |
+| temperature_c | double | Predictora de clima en el origen, en la hora de salida en punto. Grados Celsius. | Open-Meteo ERA5, `temperature_2m` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
+| precipitation_mm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en milímetros. | Open-Meteo ERA5, `precipitation` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
+| snowfall_cm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en centímetros. | Open-Meteo ERA5, `snowfall` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
+| wind_speed_kmh | double | Predictora de clima. Viento a 10 metros en esa marca, en km/h. | Open-Meteo ERA5, `wind_speed_10m` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
+| wind_gusts_kmh | double | Predictora de clima. Ráfagas a 10 metros en esa marca, en km/h. | Open-Meteo ERA5, `wind_gusts_10m` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
+| cloud_cover_pct | double | Predictora de clima. Nubosidad en esa marca, en porcentaje. | Open-Meteo ERA5, `cloud_cover` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
 | airline_delay_rate_prior | double | Predictora histórica. Tasa de llegadas demoradas 15 minutos o más de la aerolínea en días anteriores. Nula si todavía no tiene vuelos completados. | Calculada en Gold sobre vuelos completados de días ya cerrados | Antes de salir. No incluye el día del vuelo ni los días posteriores. |
 | origin_delay_rate_prior | double | Predictora histórica. La misma tasa para el aeropuerto de origen, en días anteriores. Nula si todavía no tiene vuelos completados. | Calculada en Gold sobre vuelos completados de días ya cerrados | Antes de salir. No incluye el día del vuelo ni los días posteriores. |
 | arrival_delayed_15 | boolean | Etiqueta, no es predictora. La llegada se demoró 15 minutos o más. | `flights.csv`, `ARRIVAL_DELAY >= 15` | Al llegar. Es la única columna que usa la demora de ese vuelo. |
