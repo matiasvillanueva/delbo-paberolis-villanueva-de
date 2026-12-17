@@ -91,9 +91,12 @@ def prior_delay_rates(days: list[tuple[int, int]]) -> list[float | None]:
 # MAGIC ## Predictoras
 # MAGIC
 # MAGIC Mes, día de la semana, hora de salida, aerolínea, origen, destino, distancia, tiempo
-# MAGIC programado, feriado federal, las seis mediciones de clima en la hora de salida, y las dos
-# MAGIC tasas históricas. `flight_date` y `flight_number` viajan como metadato de la fila, no como
-# MAGIC predictoras. `dataset_split` también es metadato.
+# MAGIC programado, feriado federal, feriado público estatal en el origen, las seis mediciones de
+# MAGIC clima en la hora de salida, y las dos tasas históricas. `flight_date` y `flight_number`
+# MAGIC viajan como metadato de la fila, no como predictoras. `dataset_split` también es metadato.
+# MAGIC
+# MAGIC `origin_state_holiday` ya viene calculado en `silver.flights`. Es calendario del estado de
+# MAGIC origen, no operación del vuelo, así que se conoce antes de salir.
 # MAGIC
 # MAGIC El embudo de `ml_population_log` cuenta en orden: todos, cancelados, desviados que no
 # MAGIC estaban ya contados como cancelados, completados sin clima, y la población. Las cinco
@@ -144,6 +147,7 @@ def _with_features(population, completed, federal, train_end, valid_end) -> Data
         "scheduled_time_minutes",
         "distance_miles",
         F.coalesce(F.col("_holiday"), F.lit(False)).alias("is_federal_holiday"),
+        "origin_state_holiday",
         "temperature_c",
         "precipitation_mm",
         "snowfall_cm",
@@ -197,6 +201,7 @@ COLUMNS = {
     "scheduled_time_minutes": "Predictora de programación. Duración programada, en minutos. Se conoce antes de salir.",
     "distance_miles": "Predictora de programación. Distancia, en millas. Se conoce antes de salir.",
     "is_federal_holiday": "Predictora de calendario. El día es feriado nacional. Se conoce antes de salir.",
+    "origin_state_holiday": "Predictora de calendario. El estado del aeropuerto de origen tiene un feriado público estatal ese día. Se conoce antes de salir.",
     "temperature_c": "Predictora de clima en el origen, en la hora de salida en punto (14:35 usa las 14:00). Grados Celsius. Reanálisis ERA5.",
     "precipitation_mm": "Predictora de clima. Acumulado de la hora previa a esa marca, en milímetros.",
     "snowfall_cm": "Predictora de clima. Acumulado de la hora previa a esa marca, en centímetros.",

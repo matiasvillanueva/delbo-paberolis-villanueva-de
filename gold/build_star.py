@@ -210,6 +210,9 @@ def _dim_weather(weather: DataFrame) -> DataFrame:
 # MAGIC Los indicadores de 15 minutos quedan nulos cuando la demora es nula, y verdaderos cuando
 # MAGIC la demora es mayor o igual a 15.
 # MAGIC
+# MAGIC `origin_state_holiday` se copia de Silver. Va en el hecho y no en `dim_date`: depende del
+# MAGIC día y del estado del origen, y la fecha sola no alcanza para saberlo.
+# MAGIC
 # MAGIC Al escribir, el conteo del hecho tiene que coincidir con `silver.flights`. Si no, la
 # MAGIC corrida falla: la integridad incluye que no se pierda ningún vuelo. Después del overwrite
 # MAGIC se vuelven a cargar los comentarios de Unity Catalog, porque el replace no los conserva.
@@ -266,6 +269,7 @@ def _fact(flights, weather, dim_date, dim_airline, dim_airport, dim_weather) -> 
         F.coalesce(F.col("origin_airport_sk"), F.lit(UNKNOWN_SK)).alias("origin_airport_sk"),
         F.coalesce(F.col("destination_airport_sk"), F.lit(UNKNOWN_SK)).alias("destination_airport_sk"),
         F.coalesce(F.col("weather_sk"), F.lit(UNKNOWN_SK)).alias("weather_sk"),
+        "origin_state_holiday",
         "departure_delay_minutes",
         "arrival_delay_minutes",
         "scheduled_time_minutes",
@@ -294,6 +298,7 @@ FACT_COLUMNS = {
     "origin_airport_sk": "Clave de dim_airport para el origen. -1 si el CSV no trae un código IATA resoluble.",
     "destination_airport_sk": "Clave de dim_airport para el destino. -1 si el CSV no trae un código IATA resoluble.",
     "weather_sk": "Clave de dim_weather, el clima en el origen en la hora de salida en punto. -1 si ese origen no tiene clima.",
+    "origin_state_holiday": "El estado del aeropuerto de origen tiene un feriado público estatal ese día. Falso si el origen no tiene estado, como en octubre. Se conoce antes de salir.",
     "departure_delay_minutes": "Demora de salida en minutos. Negativa si salió antes. Nula si el vuelo no salió.",
     "arrival_delay_minutes": "Demora de llegada en minutos. Nula si el vuelo se canceló o se desvió.",
     "scheduled_time_minutes": "Duración programada, en minutos. Se conoce antes de salir.",

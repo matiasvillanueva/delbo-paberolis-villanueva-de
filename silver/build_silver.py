@@ -59,6 +59,10 @@ FLIGHT_KEY = (
     "scheduled_departure",
 )
 
+# Tipo de Nager.Date para el feriado público. Los otros (opcional, escolar, conmemoración)
+# no prenden origin_state_holiday.
+PUBLIC_HOLIDAY = "Public"
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -99,7 +103,8 @@ def scheduled_minute(hhmm: str) -> int:
 # MAGIC clima en Bronze.
 # MAGIC
 # MAGIC En feriados, `is_federal` copia `global` de Nager.Date. Un feriado de algunos estados queda
-# MAGIC en falso y no entra al calendario ni a las predictoras.
+# MAGIC en falso y no entra al calendario nacional. `states` dice dónde rige, en dos letras, como
+# MAGIC `airports.state`: Nager.Date lo llama `counties`, pero trae estados (`US-CA` pasa a `CA`).
 # MAGIC
 # MAGIC En clima, Bronze dejó el JSON de la API. `_local_time` toma el timestamp sin zona, le resta
 # MAGIC `utc_offset_seconds` y lo convierte a la zona `timezone` de la respuesta: `timezone=auto` no
@@ -136,13 +141,14 @@ def conform_airports(airports: DataFrame) -> DataFrame:
 
 
 def conform_holidays(holidays: DataFrame) -> DataFrame:
-    """Una fila por feriado. is_federal marca los que Nager.Date publica como nacionales."""
+    """Una fila por feriado. is_federal marca los nacionales; states, dónde rige uno estatal."""
     return holidays.select(
         F.to_date("date").alias("holiday_date"),
         F.col("localName").alias("local_name"),
         F.col("name").alias("name"),
         F.col("countryCode").alias("country_code"),
         F.col("global").cast("boolean").alias("is_federal"),
+        F.transform("counties", lambda county: F.substring_index(county, "-", -1)).alias("states"),
         F.col("types").alias("types"),
     )
 
@@ -214,25 +220,54 @@ def conform_weather(weather: DataFrame) -> DataFrame:
 # MAGIC está en el catálogo, la columna tipada queda nula y la cruda conserva el valor. La clave
 # MAGIC natural incluye el destino crudo: sin él, dos vuelos distintos comparten el resto de los
 # MAGIC campos. Los flags salen de comparar el texto `"1"`. Las demoras se castean a entero.
+# MAGIC
+# MAGIC `origin_state_holiday` es verdadero cuando el estado del aeropuerto de origen tiene un
+# MAGIC feriado público estatal ese día. Mira solo el origen, que es donde ocurre la salida. Cuenta
+# MAGIC solo el tipo `Public`: un feriado opcional, uno escolar o una conmemoración no lo prenden.
+# MAGIC Un origen sin estado queda en falso: es octubre, y no hay estado contra el cual cruzar. El
+# MAGIC feriado nacional no prende este flag; ese va por `is_federal`.
 
 # COMMAND ----------
 
-def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
-    """Una fila por vuelo programado, con tipos y con el código IATA resuelto."""
-    known = airports.select(F.col("airport_code").alias("_airport_code"))
+def conform_flights(flights: DataFrame, airports: DataFrame, holidays: DataFrame) -> DataFrame:
+    """Una fila por vuelo programado, con tipos, el código IATA resuelto y el feriado del origen."""
+    known = airports.select(
+        F.col("airport_code").alias("_airport_code"), F.col("state").alias("_state")
+    )
+    # distinct: un estado con dos feriados el mismo día no puede duplicar el vuelo.
+    state_holidays = (
+        holidays.where(~F.col("is_federal") & F.array_contains("types", PUBLIC_HOLIDAY))
+        .select(
+            F.col("holiday_date").alias("_holiday_date"),
+            F.explode("states").alias("_holiday_state"),
+        )
+        .distinct()
+    )
     departure = F.lpad("SCHEDULED_DEPARTURE", 4, "0")
     hour = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 1, 2).cast("int"))
     minute = F.when(departure == "2400", F.lit(0)).otherwise(F.substring(departure, 3, 2).cast("int"))
     flight_date = F.to_date(F.concat_ws("-", "YEAR", F.lpad("MONTH", 2, "0"), F.lpad("DAY", 2, "0")))
 
-    coded = flights.join(
-        known.select(F.col("_airport_code").alias("_origin_code")),
-        F.col("ORIGIN_AIRPORT") == F.col("_origin_code"),
-        "left",
-    ).join(
-        known.select(F.col("_airport_code").alias("_destination_code")),
-        F.col("DESTINATION_AIRPORT") == F.col("_destination_code"),
-        "left",
+    coded = (
+        flights.join(
+            known.select(
+                F.col("_airport_code").alias("_origin_code"),
+                F.col("_state").alias("_origin_state"),
+            ),
+            F.col("ORIGIN_AIRPORT") == F.col("_origin_code"),
+            "left",
+        )
+        .join(
+            known.select(F.col("_airport_code").alias("_destination_code")),
+            F.col("DESTINATION_AIRPORT") == F.col("_destination_code"),
+            "left",
+        )
+        .join(
+            state_holidays,
+            (flight_date == F.col("_holiday_date"))
+            & (F.col("_origin_state") == F.col("_holiday_state")),
+            "left",
+        )
     )
     return coded.select(
         flight_date.alias("flight_date"),
@@ -247,6 +282,7 @@ def conform_flights(flights: DataFrame, airports: DataFrame) -> DataFrame:
         F.col("_destination_code").alias("destination_airport_code"),
         F.col("ORIGIN_AIRPORT").alias("origin_airport_raw"),
         F.col("DESTINATION_AIRPORT").alias("destination_airport_raw"),
+        F.col("_holiday_state").isNotNull().alias("origin_state_holiday"),
         departure.alias("scheduled_departure"),
         hour.alias("scheduled_departure_hour"),
         minute.alias("scheduled_departure_minute"),
@@ -329,9 +365,10 @@ def quality_results(spark: SparkSession, catalog: str) -> DataFrame:
 # MAGIC %md
 # MAGIC ## Escritura
 # MAGIC
-# MAGIC Primero aerolíneas, aeropuertos, feriados y clima. Después los vuelos, usando el dataframe
-# MAGIC de aeropuertos ya conformado. Al final, `quality_results`. Cada tabla se reemplaza con
-# MAGIC overwrite de Delta. El notebook no pide parámetros: escribe en el catálogo de arriba.
+# MAGIC Primero aerolíneas, aeropuertos, feriados y clima. Después los vuelos, usando los
+# MAGIC dataframes de aeropuertos y de feriados ya conformados. Al final, `quality_results`. Cada
+# MAGIC tabla se reemplaza con overwrite de Delta. El notebook no pide parámetros: escribe en el
+# MAGIC catálogo de arriba.
 
 # COMMAND ----------
 
@@ -354,7 +391,9 @@ def build_silver(spark: SparkSession, catalog: str, batch_id: str) -> None:
     _write(spark, catalog, batch_id, "holidays", holidays)
     _write(spark, catalog, batch_id, "weather_hourly", weather)
 
-    flights = conform_flights(spark.table(qualified(catalog, "bronze", "flights")), airports)
+    flights = conform_flights(
+        spark.table(qualified(catalog, "bronze", "flights")), airports, holidays
+    )
     _write(spark, catalog, batch_id, "flights", flights)
     _write(spark, catalog, batch_id, "quality_results", quality_results(spark, catalog))
 

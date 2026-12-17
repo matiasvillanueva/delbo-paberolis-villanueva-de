@@ -16,6 +16,7 @@ Un vuelo programado de 2015, incluidos cancelados y desviados. 5.819.079 filas.
 | origin_airport_sk | int | Clave de `dim_airport` para el origen. `-1` si el CSV no trae un IATA resoluble. | Gold | Al construir la estrella. El origen se conoce antes de salir. |
 | destination_airport_sk | int | Clave de `dim_airport` para el destino. `-1` si el CSV no trae un IATA resoluble. | Gold | Al construir la estrella. El destino se conoce antes de salir. |
 | weather_sk | int | Clave de `dim_weather`, el clima en el origen en la hora de salida en punto (14:35 usa las 14:00). `-1` si ese origen no tiene clima. | Gold, desde Open-Meteo vía Silver | La categoría se arma en Gold. El clima de reanálisis no es un pronóstico: se usa como si el pronóstico de esa hora fuera perfecto. |
+| origin_state_holiday | boolean | El estado del aeropuerto de origen tiene un feriado público estatal ese día. Falso si el origen no tiene estado, como en octubre. | Nager.Date, `counties` de los feriados con `global` falso y tipo `Public`, cruzado en Silver con `airports.csv`, `STATE` | Antes de salir. Es un dato del calendario del estado de origen. |
 | departure_delay_minutes | int | Demora de salida en minutos. Negativa si salió antes. Nula si el vuelo no salió. | `flights.csv`, columna `DEPARTURE_DELAY` | Después de la salida. No es predictora. |
 | arrival_delay_minutes | int | Demora de llegada en minutos. Nula si el vuelo se canceló o se desvió. | `flights.csv`, columna `ARRIVAL_DELAY` | Al llegar. No es predictora. |
 | scheduled_time_minutes | int | Duración programada, en minutos. | `flights.csv`, columna `SCHEDULED_TIME` | Antes de salir. |
@@ -91,6 +92,7 @@ Una fila por vuelo completado con clima en el origen. 4.244.042 filas en una cor
 | scheduled_time_minutes | int | Predictora de programación. Duración programada, en minutos. | `flights.csv`, `SCHEDULED_TIME` | Antes de salir. |
 | distance_miles | int | Predictora de programación. Distancia, en millas. | `flights.csv`, `DISTANCE` | Antes de salir. |
 | is_federal_holiday | boolean | Predictora de calendario. El día es feriado nacional. | Nager.Date, `global` | Antes de salir. |
+| origin_state_holiday | boolean | Predictora de calendario. El estado del aeropuerto de origen tiene un feriado público estatal ese día. | Nager.Date, `counties` de los feriados con `global` falso y tipo `Public`, cruzado en Silver con `airports.csv`, `STATE` | Antes de salir. |
 | temperature_c | double | Predictora de clima en el origen, en la hora de salida en punto. Grados Celsius. | Open-Meteo ERA5, `temperature_2m` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
 | precipitation_mm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en milímetros. | Open-Meteo ERA5, `precipitation` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |
 | snowfall_cm | double | Predictora de clima. Acumulado de la hora previa a esa marca, en centímetros. | Open-Meteo ERA5, `snowfall` | Reanálisis de esa hora. Pronóstico supuesto perfecto. |

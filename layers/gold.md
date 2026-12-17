@@ -1,50 +1,79 @@
 # Gold
 
-Las dos preguntas del trabajo no se responden con las mismas filas. La analítica quiere todos los vuelos programados, también los que no llegaron, para ver cuándo y con qué clima se demoran. La predictiva quiere solo vuelos que tienen etiqueta y predictoras conocidas antes de salir. Por eso hay dos productos, y los dos leen Silver. Ninguno entrena un modelo: el entregable es el dato que hace posible cada respuesta.
+Hay dos preguntas y no se responden con las mismas filas. La analítica quiere todos los vuelos programados, también los que no llegaron, para ver cuándo y con qué clima se demoran. La predictiva quiere solo vuelos que tienen etiqueta y predictoras conocidas antes de salir. Por eso hay dos productos. Los dos leen Silver. Ninguno entrena un modelo: el entregable es el dato que hace posible cada respuesta.
 
-Una segunda estrella para el entrenamiento se descartó. Las tres preguntas se responden con joins sobre `fact_flights` y cuatro dimensiones. La tabla de entrenamiento es plana porque un modelo no va a joinear: necesita una fila por vuelo, la etiqueta y la partición al lado. Partirla en dimensiones no agrega nada y escondería qué columna es predictora.
+`gold/build_star.py` publica la estrella. `gold/build_training.py` publica la tabla plana. No se leen entre sí y pueden correr en cualquier orden después de Silver. Escriben en `delbo-paberolis-villanueva-de`. `overwrite` reemplaza cada tabla: un append duplicaría el hecho cada vez que se republica.
 
-`gold/build_star.py` publica la estrella. `gold/build_training.py` publica la tabla plana. No se leen entre sí, así que pueden correr en cualquier orden después de Silver. Escriben en `delbo-paberolis-villanueva-de`. `resolve_batch_id` (`commons/batch.py`) pone el lote. `overwrite` (`commons/tables.py`) reemplaza cada tabla: un append duplicaría el hecho cada vez que se republica.
+Una segunda estrella para el entrenamiento se descartó. Las tres preguntas se responden con joins sobre `fact_flights` y las dimensiones. La tabla de entrenamiento es plana porque un modelo no va a joinear: necesita una fila por vuelo, la etiqueta y la partición al lado.
 
 ## La estrella
 
-`build_star` lee vuelos, aerolíneas, aeropuertos, clima y feriados de Silver, arma las cuatro dimensiones y el hecho, y los escribe.
+Una estrella es una tabla de hechos flaca y varias tablas de descripción. El hecho es un vuelo. Las dimensiones dicen qué día fue, qué aerolínea, qué aeropuerto y qué clima había. La consulta une por una clave numérica, sin volver a Silver.
 
-### Por qué el grano es el vuelo programado
+El ejemplo de Silver era `DL` `1100`, de `ATL` a `JFK`, el 14 de julio de 2015 a las 14:35, con 7 minutos de demora de salida. En `fact_flights` esa fila no repite el nombre de la aerolínea ni los milímetros de lluvia. Guarda claves:
 
-El enunciado pide incluir cancelados y desviados. Si el hecho solo tuviera los que llegaron, la pregunta 1 no podría decir sobre qué población se calcula la tasa, y un mes con muchas cancelaciones se vería igual que un mes puntual. La demora de llegada y el indicador de 15 minutos quedan nulos cuando el vuelo no llegó. Así la tasa se calcula con `IS NOT NULL`, sin sacar filas de la tabla y sin tratar un cancelado como "no se demoró".
+```text
+flight_date                 2015-07-14
+airline_code                DL
+origin_airport_code         ATL
+destination_airport_code    JFK
+scheduled_departure_hour    14
+departure_delay_minutes     7
+is_departure_delayed_15     false
+is_arrival_delayed_15       false
+is_cancelled                false
+date_sk                     195
+airline_sk                  ...
+origin_airport_sk           ...
+destination_airport_sk      ...
+weather_sk                  ...
+```
 
-`_fact` copia `is_cancelled`, `is_diverted` y las demoras, y arma `is_departure_delayed_15` e `is_arrival_delayed_15`: nulos si la demora es nula, verdaderos si es mayor o igual a 15. El corte de 15 minutos es el de la pregunta, no un umbral elegido por el grupo. `fact_flights` queda con 5.819.079 filas, las mismas que Silver.
+`date_sk` 195 es el lugar del 14 de julio en el año: el 1 de enero es 1. `dim_date` de esa clave dice el mes, el día de la semana y si ese día es feriado federal. `dim_airline` traduce `airline_sk` a `Delta Air Lines Inc.`. `dim_airport` traduce el origen a Atlanta. `dim_weather` no guarda 0,0 mm: guarda la banda, por ejemplo `sin_precipitacion` y `brisa`.
 
-### Por qué las claves no cambian entre corridas
+### El hecho tiene que incluir al que no llegó
 
-Una clave aleatoria o un `monotonically_increasing_id` cambiaría cada vez que se reescribe la estrella, y una consulta guardada o un dashboard quedarían apuntando a otro vuelo. `date_sk` es la cantidad de días desde la primera fecha más uno: con un año cerrado, el 1 de enero sigue siendo 1. Las otras salen de `row_number()` ordenado por la clave de negocio. El orden no tiene empates, así que otra corrida numera igual.
+El enunciado pide cancelados y desviados. Si el hecho solo tuviera los que llegaron, la pregunta 1 no podría decir sobre qué población se calcula la tasa. Un mes con muchas cancelaciones se vería igual que un mes puntual.
 
-`_dim_date` no usa una ventana. `date_sk` sale de `datediff` contra el mínimo de `flight_date`, porque una ventana sobre 365 filas no aporta y el aviso de Spark de "una sola partición" no tiene costo en una tabla de este tamaño. Quedan 365 días de 2015. `_dim_airline` numera por `airline_code`: 14 aerolíneas. `_dim_airport` numera por `airport_code`. `_dim_weather` numera por las dos categorías. `flight_sk`, dentro de `_fact`, numera por la misma clave natural que Silver usa en los controles. Si Gold inventara otra clave, un vuelo que Silver considera único podría partirse o fusionarse.
+El grano es el vuelo programado, el mismo que Silver. `fact_flights` queda con 5.819.079 filas. `_fact` copia `is_cancelled`, `is_diverted` y las demoras, y arma `is_departure_delayed_15` e `is_arrival_delayed_15`: nulos si la demora es nula, verdaderos si es mayor o igual a 15. El corte de 15 minutos es el de la pregunta. La tasa se calcula con `IS NOT NULL`, sin sacar filas y sin tratar un cancelado como puntual.
 
-### Por qué todo vuelo se puede joinear
+### La clave no puede cambiar de corrida en corrida
 
-La consigna pide integridad referencial: todo vuelo se vincula con cada dimensión. Un inner join contra el clima o contra el aeropuerto tiraría octubre y los orígenes fuera de los 50, y la estrella dejaría de tener el grano de Silver. Esos vuelos no tienen medición. Inventarla, con un promedio del aeropuerto o un cero, haría que la pregunta 2 contara un clima que no ocurrió. La clave queda en `-1`, la fila "Sin dato", y el vuelo sigue en el análisis. Sin clima quedan octubre y los orígenes que no entraron en el top 50. En una corrida anterior, `weather_sk = -1` eran 1.497.265 vuelos. Hay que volver a publicar el número.
+Una clave aleatoria o un `monotonically_increasing_id` cambia cada vez que se reescribe la estrella. Una consulta guardada quedaría apuntando a otro vuelo.
 
-`_dim_airport` agrega esa fila con `union`: 322 aeropuertos más `-1`. `_dim_weather` hace lo mismo. `_fact` une cada vuelo con el clima del origen en `departure_local_time`. Esa marca es la hora de salida en punto: el vuelo de las 14:35 usa las 14:00, cuya precipitación es el acumulado de la hora anterior. Después une con las cuatro dimensiones. Un join que no encuentra fila deja la clave en nulo. `coalesce` la pasa a `-1`, porque un nulo en una clave no se puede joinear y rompería la integridad que el enunciado pide.
+`date_sk` es la cantidad de días desde la primera fecha más uno. Con un año cerrado, el 1 de enero sigue siendo 1 y el 14 de julio sigue siendo 195. Las otras salen de `row_number()` ordenado por la clave de negocio. `flight_sk` usa la misma clave natural que Silver usa en los controles. Quedan 365 días, 14 aerolíneas y 322 aeropuertos más la fila sin dato. El orden de esa clave no tiene empates, así que otra corrida numera igual.
 
-### Por qué el clima de la dimensión es una categoría
+### Octubre y los orígenes fuera de los 50 tienen que seguir en el hecho
 
-La pregunta 2 agrupa por condición de precipitación y de viento, no por milímetro. Guardar el real en la dimensión produciría una fila por cada valor distinto y la consulta dejaría de ser un group by de cuatro bandas. Precipitación, en milímetros de la hora previa a la marca: sin precipitación (`<= 0`), leve (`< 2,5`), moderada (`< 7,6`), intensa. Esos cortes son la escala horaria del Servicio Meteorológico de Estados Unidos. Inventar otros haría que "leve" no signifique lo mismo que en la fuente que se cita. Viento, en km/h: calmo (`< 12`), brisa (`< 29`), fuerte. Son tres bandas fijas, no percentiles calculados sobre esta corrida: un percentil cambiaría cuando cambie el conjunto de aeropuertos y la categoría de un mismo vuelo no sería estable. Si no hay medición, la categoría es nula y el hecho termina en la fila "Sin dato", por la misma razón que el aeropuerto de octubre.
+La consigna pide que todo vuelo se pueda unir con cada dimensión. Octubre no tiene código IATA, así que no tiene aeropuerto ni clima. Los orígenes que no entraron en los 50 tampoco tienen clima. Un inner join los tiraría. Inventar un clima, con un promedio o un cero, haría que la pregunta 2 contara un clima que no ocurrió.
 
-`precipitation_category` y `wind_category` aplican esos cortes en Python y están en `tests/test_gold_rules.py`. `precipitation_category_col` y `wind_category_col` son los mismos cortes como columnas, las que usan `_dim_weather` y `_fact`. Tener las dos evita que el test y el hecho discrepen en el borde, por ejemplo en 2,5 mm. La dimensión tiene una fila por combinación que aparece en los datos, más la fila `-1`: 13 filas. No se generan las combinaciones que no ocurrieron, porque una fila vacía no responde ninguna pregunta y parece un clima observado.
+La clave queda en `-1`, la fila "Sin dato", y el vuelo sigue en el análisis. `_dim_airport` agrega esa fila: 322 aeropuertos más `-1`. `_dim_weather` hace lo mismo. El vuelo de octubre, el de `origin_airport_raw` `10397`, queda con `origin_airport_sk` `-1` y `weather_sk` `-1`. `_fact` une cada vuelo con el clima del origen en `departure_local_time`. Un join que no encuentra fila deja la clave en nulo y `coalesce` la pasa a `-1`.
 
-### Por qué el feriado de la fecha es solo el nacional
+En una corrida anterior, `weather_sk = -1` eran 1.497.265 vuelos. Hay que volver a publicar el número. La fila "Sin dato" se puede filtrar en la consulta y no se confunde con un clima observado.
 
-`_dim_date` marca `is_federal_holiday` donde Silver dejó `is_federal`. Un feriado de un estado prendido en el calendario nacional haría que la pregunta por día festivo mezcle vuelos de otros estados. La dimensión queda lista para filtrar sin volver a `holidays`.
+### La pregunta 2 pide bandas, no milímetros
 
-### Por qué se cuenta el hecho contra Silver
+La pregunta agrupa por condición de precipitación y de viento. Guardar el valor real en la dimensión produciría una fila por cada número distinto. El `0.0` mm del ejemplo y un `0.2` serían dos climas, y la pregunta pide una condición.
 
-Un join mal escrito puede perder vuelos y la estrella seguir viéndose razonable. Al escribir, `build_star` compara el conteo con `silver.flights`. Si no coinciden, falla. Es el control que sí detiene la corrida: perder un vuelo, también un cancelado, rompe el grano que el enunciado pidió. Los controles de octubre en Silver no detienen nada, porque ese mes tiene que llegar hasta acá.
+Precipitación, en milímetros de la hora previa a la marca: sin precipitación (`<= 0`), leve (`< 2,5`), moderada (`< 7,6`), intensa. Esos cortes son la escala horaria del Servicio Meteorológico de Estados Unidos. Viento, en km/h: calmo (`< 12`), brisa (`< 29`), fuerte. El viento de 15,3 km/h del ejemplo cae en brisa. Si no hay medición, la categoría es nula y el hecho termina en la fila "Sin dato". `precipitation_category` y `wind_category` están en `tests/test_gold_rules.py`.
 
-Después de cada `overwrite`, `comment_on` (`commons/tables.py`) ejecuta `COMMENT ON TABLE` y `ALTER COLUMN`. El replace de Delta no conserva los comentarios. Sin volver a cargarlos, el diccionario de Unity Catalog quedaría vacío justo después de publicar.
+La dimensión tiene una fila por combinación que aparece, más la fila `-1`. En la corrida publicada son 13 filas. "Leve" significa lo mismo que en la escala que se cita. Un percentil calculado sobre esta corrida cambiaría cuando cambie el conjunto de aeropuertos. Una combinación que no ocurrió no entra: parecería un clima observado.
 
-Las tres preguntas están en `gold/queries.sql` y usan solo la estrella. Si una necesitara Silver, el modelo no alcanzaría para lo que el enunciado pide.
+### El feriado de un estado no prende el calendario nacional
+
+Nager.Date publica juntos el feriado federal y el de un estado. En Silver, el 1 de enero tiene `is_federal` verdadero y un feriado estatal lo tiene en falso. Prender los dos en `dim_date` haría que un feriado de un estado se vea como feriado de Estados Unidos.
+
+`_dim_date` marca `is_federal_holiday` donde Silver dejó `is_federal`. La dimensión se puede filtrar sin volver a `holidays`.
+
+El feriado público estatal va en el hecho. Depende del día y del estado del aeropuerto de origen, y `dim_date` tiene una fila por día: el 3 de abril, Good Friday, es feriado para el vuelo que sale de Carolina del Norte y un día común para el que sale de Georgia. `_fact` copia `origin_state_holiday` de Silver, que ya hizo ese cruce. Solo mira el origen, donde ocurre la salida, y solo cuenta el tipo `Public` de Nager.Date. Octubre queda en falso, igual que en Silver.
+
+### Perder un vuelo tiene que frenar la corrida
+
+Un join mal escrito puede perder vuelos y la estrella seguir viéndose razonable. El control de octubre en Silver no frena, porque ese mes tiene que llegar hasta acá. Perderlo en Gold sí rompe el grano.
+
+Al escribir, `build_star` compara el conteo con `silver.flights`. Si no coinciden, falla. Después de cada `overwrite`, `comment_on` vuelve a cargar el comentario de la tabla y el de cada columna. El replace de Delta no conserva los comentarios. Sin volver a cargarlos, el diccionario de Unity Catalog quedaría vacío justo después de publicar.
+
+Las tres preguntas están en `gold/queries.sql` y usan solo la estrella.
 
 1. Tasa de llegada demorada 15 minutos o más, por aerolínea y mes, sobre los vuelos que llegaron.
 2. Demora promedio de salida según precipitación y viento, para los 10 orígenes con más vuelos.
@@ -54,11 +83,33 @@ Las tres preguntas están en `gold/queries.sql` y usan solo la estrella. Si una 
 
 `build_training` publica `ml_flight_delay_training`. No ajusta ningún modelo. El enunciado lo deja opcional y el producto pedido es la tabla.
 
-### Por qué la población es más chica que el hecho
+El mismo vuelo, si llegó y tiene clima, es una fila plana. Ya no hay claves de dimensión: la aerolínea, los aeropuertos y el clima viajan al lado de la etiqueta.
 
-La etiqueta es "la llegada se demoró 15 minutos o más". Un cancelado no llegó. Un desviado no llegó al destino programado. Ponerles etiqueta 0 los contaría como puntuales. Sacarlos es lo que el enunciado llama vuelos completados. Un origen sin clima no tiene las predictoras de clima. Imputarlas con un promedio le enseñaría al modelo un clima que no se midió, y el supuesto de pronóstico perfecto dejaría de ser declarable. Esos vuelos salen de la población. En la estrella siguen, con la fila "Sin dato", porque allá la pregunta es otra.
+```text
+flight_date                 2015-07-14
+airline_code                DL
+origin_airport_code         ATL
+destination_airport_code    JFK
+month                       7
+day_of_week                 2
+scheduled_departure_hour    14
+scheduled_time_minutes      140
+distance_miles              760
+precipitation_mm            0.0
+wind_speed_kmh              15.3
+arrival_delayed_15          false
+dataset_split               train
+```
 
-`build_training` saca cancelados y desviados, une con `weather_hourly` por origen y `departure_local_time` (la hora de salida en punto) y se queda con las filas que encontraron clima. `_population_log` cuenta el embudo en ese orden: todos, cancelados, desviados que no estaban ya contados como cancelados, completados sin clima, y la población. El orden importa para que las cinco cifras sumen los vuelos de Silver y no se cuente dos veces un vuelo cancelado y desviado. En la corrida `20261209T220326Z`, que unía el clima a la hora exacta de salida:
+`arrival_delayed_15` es la etiqueta: la llegada se demoró 15 minutos o más. `dataset_split` dice si la fila es entrenamiento, validación o prueba. `flight_number` viaja como metadato, para auditar la fila, y no se usa como predictora.
+
+### Cancelados, desviados y octubre no tienen qué predecir
+
+La etiqueta es "la llegada se demoró 15 minutos o más". Un cancelado no llegó. Un desviado no llegó al destino programado. Ponerles 0 los contaría como puntuales. Octubre no tiene clima, porque el origen es un id numérico. Un origen fuera de los 50 tampoco tiene clima. Imputar ese clima con un promedio le enseñaría al modelo una medición que no existe.
+
+Salen de la población los cancelados, los desviados y los completados que no encontraron clima en el origen a la hora de salida en punto. En la estrella siguen, con la fila "Sin dato". `_population_log` cuenta el embudo en ese orden: todos, cancelados, desviados que no estaban ya contados como cancelados, completados sin clima, y la población. El orden hace que las cinco cifras sumen los vuelos de Silver.
+
+En la corrida `20261209T220326Z`, que unía el clima a la hora exacta de salida:
 
 | Paso | Filas |
 |---|---|
@@ -68,26 +119,28 @@ La etiqueta es "la llegada se demoró 15 minutos o más". Un cancelado no llegó
 | Excluidos sin clima | 1.469.966 |
 | Población | 4.244.042 |
 
-Esa corrida es anterior al cruce por hora de salida en punto. El embudo hay que volver a publicarlo.
+Esa corrida es anterior al cruce por hora de salida en punto. El embudo hay que volver a publicarlo. Octubre entra en "sin clima". La población es la que define el enunciado: vuelos completados, con clima en el origen. La estrella responde otra pregunta y por eso los conserva.
 
-### Por qué esas variables y no otras
+### Nada de lo que se sabe después de salir puede ser predictora
 
-El momento de predicción es antes de la salida programada. La operación real, la cancelación, el desvío y las causas de demora se conocen después. Meterlas, o una variable calculada con ellas, filtra la respuesta: el modelo vería que el vuelo ya se canceló para predecir si llegó tarde. `_with_features` no las copia. La etiqueta `arrival_delayed_15` es la única columna que usa la demora de llegada de ese vuelo.
+El momento de predicción es antes de la salida programada. La operación real, la cancelación, el desvío y las causas de demora se conocen después. Meterlas filtra la respuesta: el modelo vería que el vuelo ya se canceló para predecir si llegó tarde. El clima que tenemos es reanálisis ERA5, no el pronóstico de esa mañana.
 
-Las predictoras cubren lo que el enunciado pide y se conoce antes de salir: calendario (mes, día de la semana, feriado federal), ruta y programación (aerolínea, origen, destino, hora, duración, distancia), clima de la hora de salida en punto en el origen, y dos tasas históricas. `flight_date` y `flight_number` viajan como metadato. Identifican la fila para auditarla, pero no se ofrecen como predictoras: el número de vuelo memoriza una ruta y la fecha es el eje con el que se parte el dataset.
+`_with_features` no copia esas columnas. La etiqueta `arrival_delayed_15` es la única que usa la demora de llegada de ese vuelo. Las predictoras son calendario (mes, día de la semana, feriado federal, feriado público estatal en el origen), ruta y programación (aerolínea, origen, destino, hora, duración, distancia), clima de la hora de salida en punto en el origen, y dos tasas históricas. El supuesto de pronóstico perfecto está en el comentario de la tabla. El número de vuelo memoriza una ruta y la fecha es el eje con el que se parte el dataset.
 
-El clima es reanálisis ERA5, no el pronóstico que habría habido esa mañana. El enunciado pide asumir un pronóstico perfecto y declararlo. Las columnas se usan igual, con ese supuesto en el comentario de la tabla, que carga `comment_on`. Callar el supuesto haría pasar un reanálisis por una variable disponible en la operación.
+### La tasa de hoy no puede ver los vuelos de hoy
 
-### Por qué la tasa no mira el día del vuelo
+Si la tasa histórica del día incluyera los vuelos de ese mismo día, la etiqueta ayudaría a predecir la etiqueta. Si incluyera los días posteriores, el entrenamiento vería el futuro.
 
-Para cada aerolínea y cada origen, la tasa del día es la de los días anteriores. Si entrara el propio día, la etiqueta de ese vuelo ayudaría a predecir la etiqueta de ese vuelo. Si entraran los días posteriores, el entrenamiento vería el futuro. Cuando todavía no hay historia, la tasa queda nula. Rellenarla con el promedio global inventaría vuelos que esa aerolínea todavía no operó y achicaría la diferencia entre quien recién empieza y quien ya tiene un mes de demoras. `prior_delay_rates` hace la cuenta sobre una lista, para el test: `[(10, 4), (10, 1)]` da `[None, 0.4]`. El segundo día solo ve el primero. `_prior_rate` es la misma regla en Spark, con una ventana `rowsBetween(unboundedPreceding, -1)`. El `-1` deja afuera la fila actual. `_with_features` la pide dos veces, una por aerolínea y otra por origen, porque una sola tasa mezclaría un problema de la compañía con un problema del aeropuerto.
+Para cada aerolínea y cada origen, la tasa del día es la de los días anteriores. Cuando todavía no hay historia, queda nula. `prior_delay_rates` hace la cuenta sobre una lista, para el test: `[(10, 4), (10, 1)]` da `[None, 0.4]`. El primer día no tiene pasado. El segundo día, 4 demoras de 10 vuelos anteriores dan 0,4. `_prior_rate` es la misma regla en Spark, con una ventana que deja afuera la fila actual. Se calcula dos veces, una por aerolínea y otra por origen. Una sola tasa mezclaría un problema de la compañía con un problema del aeropuerto. Rellenar el nulo con el promedio global inventaría vuelos que esa aerolínea todavía no operó.
 
-### Por qué el corte es por fecha, y por qué esas fechas
+### El corte es por fecha
 
-Un corte aleatorio pondría vuelos de diciembre en el entrenamiento y vuelos de marzo en la prueba. El modelo vería el futuro de la misma temporada que dice estar prediciendo. `dataset_split` compara la fecha ISO con dos cortes inclusivos. Hasta `train_end` es `train`, hasta `valid_end` es `validation`, y el resto es `test`. Está en `tests/test_gold_rules.py`. En el notebook los cortes son `2015-08-31` y `2015-10-31`: ocho meses para que las tasas históricas tengan pasado, septiembre y octubre para validar, noviembre y diciembre como futuro que el entrenamiento no vio. `_with_features` aplica la misma comparación y la guarda en `dataset_split`.
+Un corte aleatorio pondría vuelos de diciembre en el entrenamiento y vuelos de marzo en la prueba. El modelo vería el futuro de la misma temporada que dice estar prediciendo.
 
-### Por qué no se toca el desbalance ni se imputan los nulos
+`dataset_split` compara la fecha con dos cortes inclusivos. Hasta el 31 de agosto de 2015 es entrenamiento, hasta el 31 de octubre es validación, y noviembre y diciembre son prueba. El 14 de julio cae en `train`. Está en `tests/test_gold_rules.py`. Ocho meses dejan pasado para las tasas históricas. Septiembre y octubre validan. Noviembre y diciembre son un futuro que el entrenamiento no vio. Octubre cae en validación, pero sus vuelos no entran a la población: no tienen clima. El corte sigue siendo por fecha para los vuelos que sí entran.
 
-En la corrida publicada la llegada demorada es cerca de una de cada cinco filas, y la tasa no es la misma en las tres particiones: 0,2077 en entrenamiento, 0,1327 en validación y 0,1832 en prueba. Sobremuestrear la clase minoritaria o recortar la mayoritaria cambiaría la población que el enunciado define y haría que la validación ya no mida la tasa real del mes. No se rebalancea y no se pone un peso de clase, porque esta tabla no entrena. Quien entrene después puede ponderar sin volver a armar el dato.
+### No se rebalancea y no se imputa
 
-Los nulos que quedan dentro de la población son las tasas históricas de los primeros días de cada aerolínea y cada origen. No se imputan, por la razón de arriba. El clima no tiene nulos en esta tabla: quien no tenía medición no entró.
+En la corrida publicada la llegada demorada es cerca de una de cada cinco filas, y la tasa no es la misma en las tres particiones: 0,2077 en entrenamiento, 0,1327 en validación y 0,1832 en prueba. Esas tasas hay que volver a publicarlas con el cruce por hora en punto.
+
+No se sobremuestrea, no se recorta la clase mayoritaria y no se pone un peso de clase. Los nulos que quedan dentro de la población son las tasas históricas de los primeros días de cada aerolínea y cada origen. No se imputan. El clima no tiene nulos en esta tabla: quien no tenía medición no entró. Esta tabla no entrena. Cambiar la población haría que la validación ya no mida la tasa real del mes. Quien entrene después puede ponderar sin volver a armar el dato.

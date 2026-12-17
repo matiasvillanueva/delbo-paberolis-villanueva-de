@@ -1,54 +1,153 @@
 # Silver
 
-Bronze guarda el archivo. Silver tiene que publicar una fila que el resto del pipeline pueda usar sin volver a acordarse de cómo vino el CSV: tipos, nombres de negocio y una clave que identifique al vuelo. Gold no lee Bronze justamente para no saltarse esta capa.
+Bronze guarda el archivo y el JSON. Silver es la fila que Gold puede unir: tipos, nombres de negocio y una hora que el vuelo y el clima comparten. Gold no lee Bronze.
 
-Todo está en `silver/build_silver.py`. Corre después de los tres notebooks de Bronze. No pide parámetros porque esta entrega tiene un solo catálogo, `delbo-paberolis-villanueva-de`. `build_silver` escribe primero aerolíneas, aeropuertos, feriados y clima, y después los vuelos, usando el dataframe de aeropuertos ya conformado. Si los vuelos se escribieran antes, el join contra aeropuertos leería la tabla vieja. Al final van los controles, porque tienen que mirar lo que quedó escrito, no el dataframe a medio armar. Cada tabla pasa por `with_batch` y `overwrite` (`commons/tables.py`). `resolve_batch_id` (`commons/batch.py`) pone el lote.
+Todo está en `silver/build_silver.py`. Corre después de los tres notebooks de Bronze, en `delbo-paberolis-villanueva-de`. Primero aerolíneas, aeropuertos, feriados y clima. Después los vuelos, contra los dataframes de aeropuertos y de feriados ya conformados: si se escribieran antes, el join leería la tabla vieja. Al final, los controles, sobre lo que quedó escrito.
 
-## Por qué no se tira ningún vuelo
+## La fila de Silver, con el mismo vuelo
 
-La tabla de hechos va a pedir el vuelo programado, cancelado o no. Si Silver borrara los cancelados, los desviados o los de octubre, Gold no podría cumplir ese grano y la pérdida ya no se vería. `conform_flights` no filtra. Conserva la operación real, el estado y las causas de demora: Silver es la visión completa, y es Gold quien decide qué columnas pueden salir hacia una predictora. Los flags `is_cancelled` e `is_diverted` comparan el texto `"1"` porque en Bronze todo sigue siendo string. Las demoras y las duraciones se castean a entero para poder promediarlas.
+El ejemplo de Bronze era `DL` `1100`, de `ATL` a `JFK`, el 14 de julio de 2015, salida `1435`. En `silver.flights` esa misma fila queda así:
 
-## Por qué octubre no se traduce
+```text
+flight_date            2015-07-14
+airline_code           DL
+flight_number          1100
+origin_airport_code    ATL
+destination_airport_code JFK
+origin_airport_raw     ATL
+destination_airport_raw JFK
+origin_state_holiday   false
+scheduled_departure    1435
+scheduled_departure_hour    14
+scheduled_departure_minute  35
+departure_local_time   2015-07-14T14:00
+departure_delay_minutes 7
+is_cancelled           false
+is_diverted            false
+```
 
-Esos 486.165 vuelos traen origen y destino como id numérico, no como código IATA. El mapa de ids del BTS no vino en las tres fuentes. Inventar una tabla de equivalencias dejaría un join que nadie puede auditar y que se rompería el día que el número signifique otro aeropuerto. `conform_flights` hace un left join contra los aeropuertos ya conformados. Si `ORIGIN_AIRPORT` o `DESTINATION_AIRPORT` no está en el catálogo, el código tipado queda nulo y el valor original se conserva en `origin_airport_raw` y `destination_airport_raw`. El vuelo sigue en la tabla. Lo que no se pudo resolver queda visible, en vez de desaparecer.
+`departure_local_time` baja los minutos a la hora en punto. El clima que le corresponde está en `silver.weather_hourly`, una fila por aeropuerto y hora de reloj:
 
-## Por qué la clave lleva el destino crudo
+```text
+airport_code         ATL
+weather_local_time   2015-07-14T14:00
+temperature_c        28.4
+precipitation_mm     0.0
+snowfall_cm          0.0
+wind_speed_kmh       15.3
+wind_gusts_kmh       28.0
+cloud_cover_pct      40
+```
 
-Fecha, aerolínea, número, origen y salida programada no alcanzan. En los datos hay dos vuelos distintos que comparten esos campos y se separan por el destino. Sin el destino, el control de duplicados marcaría un vuelo legítimo o, peor, dejaría pasar dos vuelos como si fueran uno. La clave usa las columnas crudas y no las tipadas: en octubre las tipadas son nulas, y dos vuelos de octubre con el mismo número quedarían indistinguibles. La clave no se materializa como columna. Vive en `FLIGHT_KEY`, que usan los controles, y Gold la vuelve a usar para numerar `flight_sk`. Si cada capa armara la clave con otras columnas, el mismo vuelo tendría dos identidades.
+El encuentro es ese par: origen IATA más `departure_local_time` = `weather_local_time`. El vuelo de las 14:35 en ATL busca la fila de ATL a las 14:00. `precipitation_mm` de esa fila es lo caído entre las 13:00 y las 14:00, porque así lo define Open-Meteo. Usar las 15:00 metería la hora siguiente a la salida. Usar las 14:35 no existe en la serie: la API viene en punto.
 
-## Por qué 2400 es medianoche, y por qué el clima no usa esa hora exacta
+La misma fila en octubre trae `origin_airport_raw` = `10397` y `origin_airport_code` nulo. No entra al encuentro: no hay IATA para buscar clima. Un origen fuera de los 50 tampoco: Bronze no pidió esa serie.
 
-En el archivo de Kaggle la salida puede venir como `2400`. Eso es medianoche, no las 24. El clima tiene horas de 0 a 23. Dejar el 24 haría que el vuelo busque una fila `T24:00` que Open-Meteo no devuelve, y quedaría sin clima por un formato. En el volume que está cargado el máximo es `2359` y el mínimo `0001`: el `2400` no apareció en esta extracción. La regla queda igual, para cuando el valor llegue. `scheduled_hour` y `scheduled_minute`, en Python puro, pasan `2400` a hora 0 y minuto 0. Están en `tests/test_gold_rules.py` porque la regla es chica y no necesita Spark. Dentro de `conform_flights` el `when` sobre `"2400"` hace lo mismo. `scheduled_departure_hour` guarda esa hora ya corregida, la de reloj, porque la pregunta de a qué hora sale el vuelo sigue siendo la hora programada.
+`flights` tiene los 5.819.079 vuelos programados, con cancelados, desviados y octubre. `weather_hourly` tiene cerca de 438.000 filas: 50 aeropuertos por las horas del año.
 
-`departure_local_time` baja los minutos. El vuelo de las 14:35 queda en `2015-07-14T14:00`, igual que `weather_local_time`. La precipitación de esa fila es el acumulado de la hora anterior, así que el cruce no usa nada posterior a la salida. La hora y el minuto programados siguen en `scheduled_departure_hour` y `scheduled_departure_minute`.
+Gold tiene que poder unir sin interpretar el CSV ni el JSON. Si Silver dejara el clima en el texto de la API, cada pregunta volvería a resolver el horario de verano. Si dejara octubre traducido a un IATA inventado, el join parecería cerrado y no se podría auditar. El JSON de Bronze sigue entero. Esta forma de cortar se puede cambiar reabriendo `weather_raw`, sin otra llamada.
 
-## Por qué los catálogos solo se renombran
+## No se tira ningún vuelo
 
-`conform_airlines` deja una fila por aerolínea, clave `airline_code`. `conform_airports` deja una fila por aeropuerto, clave `airport_code`, con latitud y longitud en double. Si venían vacías, el cast las deja nulas en lugar de cero: un cero sería una coordenada en el Atlántico y se le podría pedir clima por error. ECP, PBG y UST siguen en la tabla. No recibieron clima porque no tienen coordenada, pero borrarlos haría que un vuelo que sí los usa como destino parezca un aeropuerto desconocido.
+La tabla de hechos pide el vuelo programado, haya llegado o no. Si Silver borrara cancelados, desviados u octubre, Gold perdería ese grano y la pérdida ya no se vería.
 
-## Por qué la precipitación no se corre de hora
+`conform_flights` no filtra. Conserva la operación real, el estado y las causas de demora. `is_cancelled` e `is_diverted` comparan el texto `"1"`, porque en Bronze todo sigue siendo string. Demoras y duraciones pasan a entero. Silver es la visión completa. Gold decide qué columnas pueden salir hacia una predictora.
 
-Bronze guarda el JSON tal como llegó. `hourly_rows` lo abre y `_local_time` pasa la etiqueta de la API a hora de reloj: `timezone=auto` usa un desfase fijo y no aplica el horario de verano, y la salida programada sí es hora de reloj. `unique_local_hours` deja una fila por aeropuerto y hora. El 8 de marzo, en los aeropuertos con horario de verano, ese día tiene 23 horas. El 1 de noviembre la 01:00 ocurre dos veces; queda la primera según el `time` de la API, para que la clave sea única.
+## Octubre no se traduce
 
-Open-Meteo define `precipitation` y `snowfall` como lo acumulado en la hora anterior a la marca, no como lo que cae durante esa hora. Correrlas una hora haría que el número coincidiera mejor con "lo que pasó mientras el avión salía", pero sería otra definición, y el enunciado pide tener presente la de la API al unir con la salida. `conform_weather` cambia los nombres y parte `local_time` en fecha y hora. No desplaza nada. Las columnas se llaman `precipitation_mm` y `snowfall_cm` para que el significado no dependa de acordarse de la documentación de Open-Meteo. Queda una fila por aeropuerto y hora de reloj. Para 50 aeropuertos y un año son cerca de 438.000 filas. Si cambia el corte, se rearma desde `weather_raw` sin volver a la API.
+Los 486.165 vuelos de octubre traen origen y destino como id numérico del BTS. El resto del año trae IATA. `airports` solo tiene IATA. El mapa de ids no vino en las fuentes.
 
-## Por qué el feriado federal es `global`
+`conform_flights` hace un left join contra los aeropuertos ya conformados. Si `ORIGIN_AIRPORT` no está en el catálogo, `origin_airport_code` queda nulo y el número sigue en `origin_airport_raw`. Lo mismo para el destino. El vuelo sigue en la tabla. Inventar una equivalencia dejaría un join que nadie puede auditar. Tirar el mes escondería 486.165 vuelos.
 
-Nager.Date mezcla en la misma respuesta el feriado nacional y el de un estado. Si todo `holidays` prendiera el calendario, un feriado de un solo estado se vería como feriado de Estados Unidos y la predictora mentiría para el resto del país. `conform_holidays` castea la fecha y copia `global` a `is_federal`. El feriado estatal se queda en la tabla, con el flag en falso, por si más adelante alguien quiere usarlo. Gold filtra por ese flag y no tiene que volver a interpretar el JSON.
+## La clave necesita el destino crudo
 
-## Por qué los controles no frenan el job
+Fecha, aerolínea, número, origen y salida programada no alcanzan: hay dos vuelos distintos que comparten esos campos y se separan por el destino. En octubre los códigos tipados son nulos, así que dos vuelos de ese mes con el mismo número quedarían iguales si la clave usara las columnas tipadas.
 
-El enunciado pide el resultado de los controles y deja al grupo cuáles detienen la corrida. Una clave nula o duplicada sí sería un fallo de esta capa: no se podría identificar el vuelo. Un aeropuerto que no está en el catálogo, en este archivo, es octubre. Son 486.165 filas y son la fuente, no un bug de la carga. Si ese control cortara el pipeline, Gold no se podría construir y el análisis perdería un mes entero para señalar algo que ya sabemos.
+La clave es `flight_date`, `airline_code`, `flight_number`, `origin_airport_raw`, `destination_airport_raw` y `scheduled_departure`. No se materializa como columna. Vive en `FLIGHT_KEY`, que usan los controles. Gold la vuelve a usar para numerar `flight_sk`. Con el destino crudo, octubre sigue siendo identificable.
 
-`quality_results` cuenta filas y no las borra. Borrarlas escondería el problema en vez de medirlo. La clave nula mira las seis columnas de `FLIGHT_KEY`. La duplicada agrupa por esas seis y cuenta grupos con más de una fila. El tercer control suma aerolíneas que no están en `airlines` y vuelos con origen o destino nulo. `passed` es verdadero solo cuando `failed_rows` es 0, para que un tablero no tenga que reinterpretar el conteo. El notebook muestra la tabla y sigue.
+## 2400 es medianoche
 
-En la corrida `20261209T220000Z` los dos primeros controles dieron 0. El tercero dio 486.165, todos los vuelos de octubre. Es el resultado esperado de no traducir esos ids.
+En el archivo de Kaggle la salida puede venir como `2400`. Eso es medianoche, no las 24. El clima tiene horas de 0 a 23. Buscar `T24:00` no encuentra fila y el vuelo se queda sin clima por un formato.
+
+`scheduled_hour` y `scheduled_minute` pasan `2400` a hora 0 y minuto 0. Están en `tests/test_gold_rules.py`. `conform_flights` hace lo mismo. En el volume cargado el máximo es `2359` y el mínimo `0001`: el `2400` no apareció en esta extracción. La regla queda igual, para el día que el valor llegue.
+
+## El clima es una hora de reloj, no la etiqueta de la API
+
+`timezone=auto` etiqueta la serie con un desfase fijo y no aplica el horario de verano. En el JSON de Atlanta, `utc_offset_seconds` vale `-18000` todo el año: cinco horas detrás de UTC. En verano el reloj de Atlanta está a cuatro horas. La salida programada sí es la hora del reloj del aeropuerto. Cruzarlas directo corre el clima una hora durante los meses de verano. El 8 de marzo, en los aeropuertos con horario de verano, el día tiene 23 horas. El 1 de noviembre la 01:00 ocurre dos veces.
+
+`hourly_rows` abre el JSON de `weather_raw`. `_local_time` toma el timestamp sin zona, le resta `utc_offset_seconds` y lo pasa a la zona `timezone` de la respuesta. `unique_local_hours` deja una fila por aeropuerto y hora de reloj. Si la misma hora local aparece dos veces, se conserva la primera según el `time` de la API. Así aeropuerto más hora es único. Para 50 aeropuertos y un año son cerca de 438.000 filas.
+
+## La precipitación es la de la hora anterior
+
+Open-Meteo define `precipitation` y `snowfall` como lo acumulado en la hora anterior a la marca. En el ejemplo, el `1.2` de las 15:00 es lo caído entre las 14:00 y las 15:00. Correr el número una hora sería otra definición. Usar la hora siguiente a la salida metería información que todavía no había ocurrido.
+
+El vuelo usa la marca de su hora en punto. `conform_weather` cambia los nombres (`precipitation_mm`, `snowfall_cm`) y no desplaza los valores. La fila de las 14:00 ya ocurrió cuando el avión de las 14:35 sale.
+
+## ECP, PBG y UST siguen en el catálogo
+
+Esos tres aeropuertos no tienen coordenada, así que Bronze no les pidió clima. Un cast de latitud vacía a cero los pondría en el Atlántico.
+
+`conform_airports` deja una fila por aeropuerto. La de Atlanta queda con latitud y longitud en double. La de ECP queda con las dos en nulo:
+
+```text
+airport_code  ECP
+airport_name  Northwest Florida Beaches International Airport
+latitude      null
+longitude     null
+```
+
+`conform_airlines` deja una fila por aerolínea: `airline_code` `DL`, `airline_name` `Delta Air Lines Inc.`. Borrar ECP haría que un vuelo que lo usa como destino parezca un código desconocido, igual que octubre.
+
+## El feriado de un estado no es feriado del país
+
+Nager.Date mezcla en la misma respuesta el feriado nacional y el de un estado. El 1 de enero viene con `global: true`. Un feriado estatal viene con `global: false`.
+
+`conform_holidays` castea la fecha, copia `global` a `is_federal` y deja en `states` dónde rige el feriado. Nager.Date llama `counties` a ese campo, pero trae estados: `US-NC` pasa a `NC`, el formato de `airports.state`. El Año Nuevo queda así:
+
+```text
+holiday_date  2015-01-01
+local_name    New Year's Day
+name          New Year's Day
+country_code  US
+is_federal    true
+states        null
+```
+
+El feriado estatal se queda en la tabla, con el flag en falso, sus estados y su tipo. El Good Friday, que es feriado público en diez estados:
+
+```text
+holiday_date  2015-04-03
+local_name    Good Friday
+is_federal    false
+states        [CT, DE, HI, IN, KY, LA, NC, ND, NJ, TN]
+types         [Public]
+```
+
+Gold filtra por `is_federal` para el calendario nacional y no tiene que volver a interpretar el JSON.
+
+## El feriado público estatal marca al vuelo que sale de ese estado
+
+El atraso de salida ocurre en el origen. Un feriado de Carolina del Norte no dice nada de un vuelo que sale de Atlanta, así que el dato no puede vivir en la fecha: depende del día y del estado del aeropuerto de origen.
+
+`conform_flights` cruza el estado del origen con los feriados estatales de tipo `Public` de esa fecha y deja `origin_state_holiday`. El vuelo que sale de Charlotte (`CLT`, Carolina del Norte) el 3 de abril queda en verdadero. El de `ATL` del ejemplo, en falso. El destino no se marca. Las claves de fecha y estado se deduplican antes del join: si un estado tuviera dos feriados el mismo día, el vuelo se duplicaría.
+
+Solo cuenta el feriado público. Nager.Date publica también como estatal una conmemoración (Lincoln's Birthday, `Observance`), un feriado opcional (el Good Friday de Texas, `Optional`) y uno escolar y de oficinas públicas (Truman Day en Misuri). Prenderlos mezclaría en el mismo flag un día no laborable con uno que no lo es. El vuelo que sale de Dallas el 3 de abril queda en falso. Esos feriados siguen en `holidays`, con su tipo en `types`.
+
+Octubre queda en falso: el origen es un id numérico y no hay estado contra el cual cruzar. El 12 de octubre es Columbus Day en 33 estados e Indigenous Peoples' Day en otros tres, y cae justo en ese mes, así que ese feriado no marca ningún vuelo. En 2015 el flag solo se prende el 3 de abril, en los diez estados del Good Friday.
+
+## Octubre no puede frenar el job
+
+El enunciado pide el resultado de los controles y deja al grupo cuáles detienen la corrida. Una clave nula o duplicada impediría identificar el vuelo. Un aeropuerto que no está en el catálogo, en este archivo, es octubre: 486.165 filas, y son la fuente.
+
+`quality_results` cuenta y no borra. La clave nula mira las seis columnas de `FLIGHT_KEY`. La duplicada agrupa por esas seis y cuenta grupos con más de una fila. El tercer control suma aerolíneas que no están en `airlines` y vuelos con origen o destino nulo. `passed` es verdadero solo cuando `failed_rows` es 0. El notebook muestra la tabla y sigue.
+
+En la corrida `20261209T220000Z` los dos primeros controles dieron 0. El tercero dio 486.165, todos los vuelos de octubre. Si ese control cortara el pipeline, Gold no se podría construir. Borrar las filas escondería el problema en vez de medirlo.
 
 ## Qué queda escrito
 
 - `airlines`: una fila por aerolínea.
-- `airports`: una fila por aeropuerto. Latitud y longitud en double.
-- `holidays`: una fila por feriado, con `is_federal`.
-- `weather_hourly`: una fila por aeropuerto y hora de reloj. La precipitación es el acumulado de la hora previa a esa marca.
-- `flights`: una fila por vuelo programado, incluidos cancelados, desviados y octubre.
+- `airports`: una fila por aeropuerto. Latitud y longitud en double. ECP, PBG y UST siguen, con coordenada nula.
+- `holidays`: una fila por feriado, con `is_federal` y, si es estatal, los estados donde rige en `states`.
+- `weather_hourly`: una fila por aeropuerto de los 50 y hora de reloj. La precipitación es el acumulado de la hora previa a esa marca.
+- `flights`: una fila por vuelo programado. Entran cancelados, desviados y octubre. Octubre queda con el código tipado en nulo y el id en `*_raw`. `origin_state_holiday` marca el feriado público estatal del origen.
 - `quality_results`: los tres controles de la corrida.
