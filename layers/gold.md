@@ -29,7 +29,7 @@ destination_airport_sk      ...
 weather_sk                  ...
 ```
 
-`date_sk` 195 es el lugar del 14 de julio en el año: el 1 de enero es 1. `dim_date` de esa clave dice el mes, el día de la semana y si ese día es feriado federal. `dim_airline` traduce `airline_sk` a `Delta Air Lines Inc.`. `dim_airport` traduce el origen a Atlanta. `dim_weather` no guarda 0,0 mm: guarda la banda, por ejemplo `sin_precipitacion` y `brisa`.
+`date_sk` 195 es el lugar del 14 de julio en el año: el 1 de enero es 1. `dim_date` de esa clave dice el mes, el día de la semana, si ese día es feriado federal y, si es feriado público de algún estado, cuáles. `dim_airline` traduce `airline_sk` a `Delta Air Lines Inc.`. `dim_airport` traduce el origen a Atlanta. `dim_weather` no guarda 0,0 mm: guarda la banda, por ejemplo `sin_precipitacion` y `brisa`.
 
 ### El hecho tiene que incluir al que no llegó
 
@@ -61,11 +61,11 @@ La dimensión tiene una fila por combinación que aparece, más la fila `-1`. En
 
 ### El feriado de un estado no prende el calendario nacional
 
-Nager.Date publica juntos el feriado federal y el de un estado. En Silver, el 1 de enero tiene `is_federal` verdadero y un feriado estatal lo tiene en falso. Prender los dos en `dim_date` haría que un feriado de un estado se vea como feriado de Estados Unidos.
+Nager.Date publica juntos el feriado federal y el de un estado. En Silver, el 1 de enero tiene `is_federal` verdadero y un feriado estatal lo tiene en falso. Prender los dos en `is_federal_holiday` haría que un feriado de un estado se vea como feriado de Estados Unidos.
 
-`_dim_date` marca `is_federal_holiday` donde Silver dejó `is_federal`. La dimensión se puede filtrar sin volver a `holidays`.
+`_dim_date` marca `is_federal_holiday` donde Silver dejó `is_federal`. El feriado público estatal entra en la misma dimensión, en otras columnas: `is_state_holiday` es verdadero si ese día lo es en al menos un estado, y `state_holiday_states` lista esos estados (`NC`, el formato de `airports.state`). El 3 de abril, Good Friday, queda con el flag en verdadero y los diez estados donde rige. Georgia no está en esa lista: para un vuelo que sale de Atlanta el día no es feriado estatal. Un feriado opcional, uno escolar o una conmemoración no entran. La dimensión se puede filtrar sin volver a `holidays`.
 
-El feriado público estatal va en el hecho. Depende del día y del estado del aeropuerto de origen, y `dim_date` tiene una fila por día: el 3 de abril, Good Friday, es feriado para el vuelo que sale de Carolina del Norte y un día común para el que sale de Georgia. `_fact` copia `origin_state_holiday` de Silver, que ya hizo ese cruce. Solo mira el origen, donde ocurre la salida, y solo cuenta el tipo `Public` de Nager.Date. Octubre queda en falso, igual que en Silver.
+El hecho sigue marcando el vuelo. `origin_state_holiday` depende del día y del estado del aeropuerto de origen, y `dim_date` tiene una fila por día. `_fact` copia ese flag de Silver, que ya cruzó el origen. Solo mira el origen, donde ocurre la salida, y solo cuenta el tipo `Public` de Nager.Date. Octubre queda en falso, igual que en Silver.
 
 ### Perder un vuelo tiene que frenar la corrida
 

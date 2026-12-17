@@ -115,9 +115,11 @@ def wind_category_col(kilometers_per_hour):
 # MAGIC ## Dimensiones
 # MAGIC
 # MAGIC La fecha no usa una ventana: `date_sk` sale de `datediff` contra el mínimo. `is_federal_holiday`
-# MAGIC sale de los feriados nacionales. Aerolínea, aeropuerto y clima usan `row_number()` ordenado
-# MAGIC por la clave de negocio, sin partición. Spark avisa que mueve todo a una partición; en estas
-# MAGIC tablas son 14, 322 y 12 filas.
+# MAGIC sale de los feriados nacionales. `is_state_holiday` y `state_holiday_states` salen de los
+# MAGIC feriados públicos de uno o más estados: el flag dice que ese día lo es en algún estado, y la
+# MAGIC lista dice en cuáles. Un feriado opcional, escolar o una conmemoración no entran. Aerolínea,
+# MAGIC aeropuerto y clima usan `row_number()` ordenado por la clave de negocio, sin partición. Spark
+# MAGIC avisa que mueve todo a una partición; en estas tablas son 14, 322 y 12 filas.
 # MAGIC
 # MAGIC Aeropuerto y clima agregan la fila `-1` con `union`. La de clima tiene una fila por
 # MAGIC combinación que aparece en los datos, más esa fila: 13 filas en la corrida de referencia.
@@ -136,9 +138,22 @@ def _dim_date(flights: DataFrame, holidays: DataFrame) -> DataFrame:
         .select(F.col("holiday_date").alias("flight_date"))
         .distinct()
     )
+    # Mismo criterio que origin_state_holiday: público y no nacional. La lista es del día,
+    # no del vuelo: Good Friday queda en los estados donde rige, no como feriado de todo el país.
+    state = (
+        holidays.where(~F.col("is_federal") & F.array_contains("types", "Public"))
+        .groupBy(F.col("holiday_date").alias("flight_date"))
+        .agg(
+            F.array_sort(F.array_distinct(F.flatten(F.collect_list("states")))).alias(
+                "_state_holiday_states"
+            )
+        )
+    )
     start = dates.agg(F.min("flight_date")).first()[0]
+    no_states = F.expr("cast(array() as array<string>)")
     return (
         dates.join(federal.withColumn("_holiday", F.lit(True)), "flight_date", "left")
+        .join(state, "flight_date", "left")
         .select(
             (F.datediff("flight_date", F.lit(start)) + 1).alias("date_sk"),
             "flight_date",
@@ -147,6 +162,8 @@ def _dim_date(flights: DataFrame, holidays: DataFrame) -> DataFrame:
             "day",
             "day_of_week",
             F.coalesce(F.col("_holiday"), F.lit(False)).alias("is_federal_holiday"),
+            (F.coalesce(F.size("_state_holiday_states"), F.lit(0)) > 0).alias("is_state_holiday"),
+            F.coalesce(F.col("_state_holiday_states"), no_states).alias("state_holiday_states"),
         )
     )
 
@@ -210,8 +227,9 @@ def _dim_weather(weather: DataFrame) -> DataFrame:
 # MAGIC Los indicadores de 15 minutos quedan nulos cuando la demora es nula, y verdaderos cuando
 # MAGIC la demora es mayor o igual a 15.
 # MAGIC
-# MAGIC `origin_state_holiday` se copia de Silver. Va en el hecho y no en `dim_date`: depende del
-# MAGIC día y del estado del origen, y la fecha sola no alcanza para saberlo.
+# MAGIC `origin_state_holiday` se copia de Silver. `dim_date` dice qué estados tienen feriado
+# MAGIC público ese día; el hecho dice si el origen del vuelo es uno de ellos. Octubre queda en
+# MAGIC falso: no hay estado contra el cual cruzar.
 # MAGIC
 # MAGIC Al escribir, el conteo del hecho tiene que coincidir con `silver.flights`. Si no, la
 # MAGIC corrida falla: la integridad incluye que no se pierda ningún vuelo. Después del overwrite
@@ -308,7 +326,10 @@ FACT_COLUMNS = {
     "is_departure_delayed_15": "La salida se demoró 15 minutos o más. Nulo si no hay demora de salida.",
     "is_arrival_delayed_15": "La llegada se demoró 15 minutos o más. Nulo si el vuelo no llegó al destino.",
 }
-_DATE_COMMENT = "Un día de 2015. is_federal_holiday sale de los feriados nacionales de Nager.Date."
+_DATE_COMMENT = (
+    "Un día de 2015. is_federal_holiday sale de los feriados nacionales de Nager.Date. "
+    "is_state_holiday y state_holiday_states salen de los feriados públicos de uno o más estados."
+)
 _DATE_COLUMNS = {
     "date_sk": "Clave subrogada. Es el número de día desde la primera fecha, empezando en 1.",
     "flight_date": "Fecha del calendario.",
@@ -317,6 +338,8 @@ _DATE_COLUMNS = {
     "day": "Día del mes.",
     "day_of_week": "Día de la semana tal como viene en el CSV: 1 es lunes y 7 es domingo.",
     "is_federal_holiday": "Ese día hay un feriado nacional de Estados Unidos.",
+    "is_state_holiday": "Ese día hay un feriado público en al menos un estado. No es feriado nacional.",
+    "state_holiday_states": "Estados donde ese día es feriado público. Vacío si no lo es en ninguno. El código es el de airports.state, por ejemplo NC.",
 }
 _AIRLINE_COMMENT = "Una aerolínea. La clave de negocio es el código IATA."
 _AIRLINE_COLUMNS = {

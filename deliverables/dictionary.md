@@ -28,7 +28,7 @@ Un vuelo programado de 2015, incluidos cancelados y desviados. 5.819.079 filas.
 
 ## dim_date
 
-Un día de 2015. 365 filas. `is_federal_holiday` sale de los feriados nacionales de Nager.Date.
+Un día de 2015. 365 filas. `is_federal_holiday` sale de los feriados nacionales de Nager.Date. `is_state_holiday` y `state_holiday_states` salen de los feriados públicos de uno o más estados.
 
 | Columna | Tipo | Descripción | Origen | Momento de disponibilidad |
 |---|---|---|---|---|
@@ -39,6 +39,8 @@ Un día de 2015. 365 filas. `is_federal_holiday` sale de los feriados nacionales
 | day | int | Día del mes. | `flights.csv`, `DAY` | Antes de salir. |
 | day_of_week | int | Día de la semana tal como viene en el CSV: 1 es lunes y 7 es domingo. | `flights.csv`, `DAY_OF_WEEK` | Antes de salir. |
 | is_federal_holiday | boolean | Ese día hay un feriado nacional de Estados Unidos. | Nager.Date, campo `global`, pasado a `is_federal` en Silver | Antes de salir. Es un dato del calendario. |
+| is_state_holiday | boolean | Ese día hay un feriado público en al menos un estado. No es feriado nacional. | Nager.Date, feriados con `global` falso y tipo `Public` | Antes de salir. Es un dato del calendario. |
+| state_holiday_states | array of string | Estados donde ese día es feriado público. Vacío si no lo es en ninguno. El código es el de `airports.state`, por ejemplo `NC`. | Nager.Date, `counties` de esos feriados, pasado a `states` en Silver | Antes de salir. Es un dato del calendario. |
 
 ## dim_airline
 
