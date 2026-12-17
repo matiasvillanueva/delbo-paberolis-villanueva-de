@@ -33,8 +33,6 @@ sys.path.insert(0, os.path.dirname(os.getcwd()))
 from commons.batch import resolve_batch_id
 from commons.tables import overwrite, qualified, with_batch
 
-CATALOG = "delbo-paberolis-villanueva-de"
-
 HOURLY_VARIABLES = (
     "temperature_2m",
     "precipitation",
@@ -399,9 +397,11 @@ def build_silver(spark: SparkSession, catalog: str, batch_id: str) -> None:
 
 
 def run_notebook() -> None:
+    dbutils.widgets.text("catalog", "delbo-paberolis-villanueva-de")
+    catalog = dbutils.widgets.get("catalog")
     batch_id = resolve_batch_id("")
-    build_silver(spark, CATALOG, batch_id)
-    display(spark.table(qualified(CATALOG, "silver", "quality_results")))
+    build_silver(spark, catalog, batch_id)
+    display(spark.table(qualified(catalog, "silver", "quality_results")))
 
 
 try:

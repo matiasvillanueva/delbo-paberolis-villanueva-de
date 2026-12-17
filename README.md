@@ -42,7 +42,7 @@ Después de Bronze, en este orden:
 1. `silver/build_silver`
 2. `gold/build_star` y `gold/build_training`, en cualquier orden. Los dos leen Silver.
 
-Esos tres notebooks no piden parámetros. Escriben en `delbo-paberolis-villanueva-de` y reemplazan las tablas. Las decisiones están en `layers/silver.md` y `layers/gold.md`.
+Esos tres notebooks reciben el catálogo por el widget `catalog`. El default, y el valor del Job, es `delbo-paberolis-villanueva-de`. Reemplazan las tablas. Las decisiones están en `layers/silver.md` y `layers/gold.md`.
 
 ## Setup local
 

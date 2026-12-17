@@ -32,7 +32,6 @@ sys.path.insert(0, os.path.dirname(os.getcwd()))
 from commons.batch import resolve_batch_id
 from commons.tables import comment_on, overwrite, qualified, with_batch
 
-CATALOG = "delbo-paberolis-villanueva-de"
 UNKNOWN_SK = -1
 
 # COMMAND ----------
@@ -409,8 +408,10 @@ def build_star(spark: SparkSession, catalog: str, batch_id: str) -> None:
 
 
 def run_notebook() -> None:
-    build_star(spark, CATALOG, resolve_batch_id(""))
-    display(spark.table(qualified(CATALOG, "gold", "fact_flights")).groupBy("weather_sk").count())
+    dbutils.widgets.text("catalog", "delbo-paberolis-villanueva-de")
+    catalog = dbutils.widgets.get("catalog")
+    build_star(spark, catalog, resolve_batch_id(""))
+    display(spark.table(qualified(catalog, "gold", "fact_flights")).groupBy("weather_sk").count())
 
 
 try:

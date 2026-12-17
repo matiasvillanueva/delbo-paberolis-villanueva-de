@@ -2,6 +2,9 @@ resources:
   jobs:
     Automation:
       name: Automation
+      parameters:
+        - name: catalog
+          default: delbo-paberolis-villanueva-de
       timeout_seconds: 14400
       email_notifications:
         on_failure:

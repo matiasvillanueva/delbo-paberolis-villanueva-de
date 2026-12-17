@@ -101,7 +101,7 @@ Parámetros del Job, para poder apuntar a otro catálogo de Bronze, otra carpeta
 | `end_date` | `2015-12-31` |
 | `top_n` | `50` |
 
-Silver y Gold escriben en el mismo catálogo fijo. El rango de fechas recorta el clima y los feriados. No recorta el CSV: `ingest_flights` carga el archivo entero.
+Silver y Gold escriben en el mismo catálogo. Lo reciben por el parámetro `catalog` del Job, el mismo que Bronze. El rango de fechas recorta el clima y los feriados. No recorta el CSV: `ingest_flights` carga el archivo entero.
 
 Cómputo: un job cluster de un nodo, no el cluster all-purpose. El clima corre en el driver, con llamadas HTTP, y un cluster interactivo quedaría encendido entre corridas. Serverless se descartó para esta carga porque la tarea larga es de red en el driver y el job cluster chico alcanza. Etiquetas de costo: `proyecto=tp-vuelos` y el nombre del grupo.
 

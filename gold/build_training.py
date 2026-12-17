@@ -31,7 +31,6 @@ sys.path.insert(0, os.path.dirname(os.getcwd()))
 from commons.batch import resolve_batch_id
 from commons.tables import comment_on, overwrite, qualified, with_batch
 
-CATALOG = "delbo-paberolis-villanueva-de"
 LABEL = "arrival_delayed_15"
 TRAIN_END = "2015-08-31"
 VALID_END = "2015-10-31"
@@ -268,8 +267,10 @@ def build_training(
 
 
 def run_notebook() -> None:
-    build_training(spark, CATALOG, resolve_batch_id(""), TRAIN_END, VALID_END)
-    display(spark.table(qualified(CATALOG, "gold", "ml_population_log")))
+    dbutils.widgets.text("catalog", "delbo-paberolis-villanueva-de")
+    catalog = dbutils.widgets.get("catalog")
+    build_training(spark, catalog, resolve_batch_id(""), TRAIN_END, VALID_END)
+    display(spark.table(qualified(catalog, "gold", "ml_population_log")))
 
 
 try:
