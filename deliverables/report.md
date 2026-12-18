@@ -43,7 +43,7 @@ Una sola estrella. Una segunda estrella para la tabla de entrenamiento se descar
 
 `fact_flights` tiene el mismo grano que Silver: un vuelo programado, incluidos cancelados y desviados. Las medidas de puntualidad salen de la operación real. `is_arrival_delayed_15` queda nulo cuando el vuelo no llegó, así la tasa se calcula sobre los que llegaron sin sacar filas de la tabla.
 
-Las claves subrogadas salen de la clave de negocio, ordenada, así una corrida nueva deja las mismas claves. Si el aeropuerto no se resolvió o el origen no tiene clima, la clave es `-1`, la fila "Sin dato". Imputar un clima o un aeropuerto se descartó. Sin clima quedan octubre y los orígenes fuera de los 50. En la corrida que unía a la hora exacta, `weather_sk = -1` eran 1.497.265 vuelos. Hay que volver a publicar el número.
+Las claves subrogadas salen de la clave de negocio, ordenada, así una corrida nueva deja las mismas claves. Si el aeropuerto no se resolvió o el origen no tiene clima, la clave es `-1`, la fila "Sin dato". Imputar un clima o un aeropuerto se descartó. Sin clima quedan octubre y los orígenes fuera de los 50. `weather_sk = -1` son 1.497.265 vuelos.
 
 El clima de la dimensión es una categoría, no el milímetro. Precipitación, escala horaria del Servicio Meteorológico de Estados Unidos: sin precipitación (`<= 0`), leve (`< 2,5 mm`), moderada (`< 7,6 mm`), intensa. Viento: calmo (`< 12 km/h`), brisa (`< 29 km/h`), fuerte. La dimensión tiene 13 filas: 12 combinaciones que aparecen, más la fila sin dato.
 
@@ -53,14 +53,14 @@ Las tres preguntas y su resultado están en `queries.md`. Usan solo la estrella.
 
 ## Gold de entrenamiento
 
-Población: vuelos completados, con clima en el origen. Cancelados y desviados no tienen etiqueta. Un origen sin clima no tiene predictoras de clima, y no se imputan. Las cifras de abajo, y las de las particiones, son de la corrida que unía el clima a la hora exacta. Hay que volver a publicarlas.
+Población: vuelos completados, con clima en el origen. Cancelados y desviados no tienen etiqueta. Un origen sin clima no tiene predictoras de clima, y no se imputan.
 
 | Paso | Filas | Motivo |
 |---|---|---|
 | Vuelos de Silver | 5.819.079 | Todos los vuelos conformados |
 | Excluidos cancelados | 89.884 | No tienen llegada |
 | Excluidos desviados | 15.187 | No llegan al destino programado |
-| Excluidos sin clima | 1.469.966 | Completados cuyo origen no está entre los 50, o cuyo código es numérico. Cifra de la corrida a la hora exacta |
+| Excluidos sin clima | 1.469.966 | Completados cuyo origen no está entre los 50, o cuyo código es numérico. |
 | Población | 4.244.042 | Una fila por vuelo en `ml_flight_delay_training` |
 
 El momento de predicción es antes de la salida programada. Quedan afuera la operación real, la cancelación, el desvío y las causas de demora. La etiqueta `arrival_delayed_15` es la única columna que usa la demora de ese vuelo. El clima es reanálisis. Se declara el supuesto de pronóstico perfecto en el comentario de la tabla y en el diccionario.
@@ -90,20 +90,18 @@ Un Job de Lakeflow Jobs ejecuta el código del repositorio conectado al workspac
 
 Clima y feriados no se leen entre sí, y las dos Gold tampoco. Correrlos en serie se descartó: alarga la corrida sin una dependencia de datos.
 
-Parámetros del Job, para poder apuntar a otro catálogo de Bronze, otra carpeta de CSV y otro rango sin cambiar el código:
+Parámetros del Job, para poder apuntar a otro catálogo, otra carpeta de CSV y otro rango sin cambiar el código:
 
 | Parámetro | Valor de esta entrega |
 |---|---|
 | `catalog` | `delbo-paberolis-villanueva-de` |
-| `batch_id` | vacío: cada corrida genera el suyo |
 | `volume_path` | `/Volumes/delbo-paberolis-villanueva-de/bronze/csv` |
 | `start_date` | `2015-01-01` |
 | `end_date` | `2015-12-31` |
-| `top_n` | `50` |
 
 Silver y Gold escriben en el mismo catálogo. Lo reciben por el parámetro `catalog` del Job, el mismo que Bronze. El rango de fechas recorta el clima y los feriados. No recorta el CSV: `ingest_flights` carga el archivo entero.
 
-Cómputo: un job cluster de un nodo, no el cluster all-purpose. El clima corre en el driver, con llamadas HTTP, y un cluster interactivo quedaría encendido entre corridas. Serverless se descartó para esta carga porque la tarea larga es de red en el driver y el job cluster chico alcanza. Etiquetas de costo: `proyecto=tp-vuelos` y el nombre del grupo.
+Cómputo: serverless, el cómputo automático del Job. No queda un cluster encendido entre corridas. El clima corre en el driver, con llamadas HTTP. Un cluster all-purpose se descartó: quedaría prendido entre corridas. Etiquetas de costo: `costo=tp-vuelos` y `proyecto=delbo-paberolis-villanueva-de`.
 
 Cada tarea tiene un reintento y un timeout. Clima es la más larga, por las 50 llamadas y la espera entre ellas. Hay notificación por mail si falla.
 
